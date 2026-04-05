@@ -13,8 +13,8 @@ import pino from 'pino';
 import path from 'path';
 import fs from 'fs';
 import db from './db.js';
-import { Server as SocketIOServer } from 'socket.io';
 import { callAI } from './ai.js';
+import { Server as SocketIOServer } from 'socket.io';
 
 const logger = pino({ level: 'silent' });
 
@@ -293,6 +293,25 @@ async function saveMessage(sessionId: string, sock: WASocket, msg: proto.IWebMes
       const filePath = path.join(uploadsDir, filename);
       fs.writeFileSync(filePath, buffer!);
       text = `/uploads/${filename}`;
+      
+      // Auto-transcribe audio
+      try {
+        const session = await db.prepare('SELECT user_id FROM whatsapp_sessions WHERE id = ?').get(sessionId) as any;
+        if (session) {
+          const base64Audio = buffer!.toString('base64');
+          const transcription = await callAI(session.user_id, "Transcribe this audio message. Return only the transcription text. If it's empty or noise, return an empty string.", "", {
+            inlineData: {
+              mimeType: "audio/mpeg",
+              data: base64Audio
+            }
+          });
+          if (transcription) {
+            (msg as any).transcription = transcription;
+          }
+        }
+      } catch (err) {
+        console.error('Auto-transcription failed:', err);
+      }
     } catch (e: any) {
       if (e.message?.includes('Forbidden') || e.message?.includes('fetch stream')) {
         console.warn(`Could not download audio (likely expired): ${e.message}`);
@@ -414,8 +433,8 @@ async function saveMessage(sessionId: string, sock: WASocket, msg: proto.IWebMes
   );
 
   if (!existing) {
-    const msgResult = await db.prepare('INSERT INTO messages (conversation_id, sender, content, type, created_at) VALUES (?, ?, ?, ?, ?)')
-      .run(conversation.id, msg.key.fromMe ? 'agent' : 'contact', text, type, timestamp);
+    const msgResult = await db.prepare('INSERT INTO messages (conversation_id, sender, content, type, created_at, transcription) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(conversation.id, msg.key.fromMe ? 'agent' : 'contact', text, type, timestamp, (msg as any).transcription || null);
     const messageId = msgResult.lastInsertRowid;
     
     await db.prepare('UPDATE conversations SET last_message_at = ? WHERE id = ?')
@@ -432,6 +451,7 @@ async function saveMessage(sessionId: string, sock: WASocket, msg: proto.IWebMes
         content: text,
         type,
         created_at: timestamp,
+        transcription: (msg as any).transcription || null,
         unread_count: updatedConv.unread_count,
         contact_name: updatedConv.contact_name,
         contact_number: updatedConv.contact_number,

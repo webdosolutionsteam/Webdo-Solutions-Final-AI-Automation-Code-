@@ -2,6 +2,7 @@ import knex from 'knex';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
+import bcrypt from 'bcryptjs';
 
 dotenv.config();
 
@@ -67,6 +68,19 @@ async function initDb() {
       table.string('password').notNullable();
       table.timestamp('created_at').defaultTo(dbProxy.fn.now());
     });
+  }
+
+  // Insert default user if not exists
+  const defaultUsername = 'webdosolutions@gmail.com';
+  const defaultPassword = 'Shdown@0331244';
+  const user = await dbProxy('users').where({ username: defaultUsername }).first();
+  if (!user) {
+    const hashedPassword = bcrypt.hashSync(defaultPassword, 10);
+    await dbProxy('users').insert({
+      username: defaultUsername,
+      password: hashedPassword
+    });
+    console.log(`Default user ${defaultUsername} created.`);
   }
 
   const hasAgents = await dbProxy.schema.hasTable('agents');
@@ -205,6 +219,8 @@ async function initDb() {
       table.integer('user_id').unsigned().references('id').inTable('users').onDelete('CASCADE');
       table.string('provider').notNullable();
       table.string('api_key').notNullable();
+      table.string('base_url');
+      table.string('model');
       table.integer('is_active').defaultTo(1);
       table.string('status').defaultTo('active');
       table.float('credits_remaining').defaultTo(0);

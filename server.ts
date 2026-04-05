@@ -89,17 +89,23 @@ app.post('/api/auth/login', async (req, res) => {
   res.json({ token });
 });
 
-app.post('/api/auth/register', async (req, res) => {
-  const { username, password } = req.body;
-  const hashedPassword = bcrypt.hashSync(password, 10);
+app.post('/api/auth/reset-password', async (req, res) => {
+  const { username, pin, newPassword } = req.body;
+  const SECURITY_PIN = '0331244';
 
-  try {
-    const result = await db.prepare('INSERT INTO users (username, password) VALUES (?, ?)').run(username, hashedPassword);
-    const token = jwt.sign({ id: result.lastInsertRowid, username }, JWT_SECRET);
-    res.json({ token });
-  } catch (error) {
-    res.status(400).json({ error: 'Username already exists' });
+  if (pin !== SECURITY_PIN) {
+    return res.status(403).json({ error: 'Invalid security pin' });
   }
+
+  const user = await db.prepare('SELECT id FROM users WHERE username = ?').get(username) as any;
+  if (!user) {
+    return res.status(404).json({ error: 'User not found' });
+  }
+
+  const hashedPassword = bcrypt.hashSync(newPassword, 10);
+  await db.prepare('UPDATE users SET password = ? WHERE id = ?').run(hashedPassword, user.id);
+  
+  res.json({ success: true, message: 'Password reset successfully' });
 });
 
 // --- Settings Routes ---
@@ -124,7 +130,7 @@ app.get('/api/settings', authenticateToken, async (req: any, res) => {
 });
 
 app.post('/api/settings', authenticateToken, async (req: any, res) => {
-  const { provider, api_key } = req.body;
+  const { provider, api_key, base_url, model } = req.body;
   
   if (!provider || !api_key) {
     return res.status(400).json({ error: 'Provider and API key are required' });
@@ -139,11 +145,11 @@ app.post('/api/settings', authenticateToken, async (req: any, res) => {
 
     const existing = await db.prepare('SELECT id FROM settings WHERE user_id = ? AND provider = ?').get(req.user.id, provider) as any;
     if (existing) {
-      await db.prepare("UPDATE settings SET api_key = ?, is_active = 1, status = 'active', credits_remaining = ? WHERE id = ?")
-        .run(api_key, validation.credits, existing.id);
+      await db.prepare("UPDATE settings SET api_key = ?, base_url = ?, model = ?, is_active = 1, status = 'active', credits_remaining = ? WHERE id = ?")
+        .run(api_key, base_url || null, model || null, validation.credits, existing.id);
     } else {
-      await db.prepare('INSERT INTO settings (user_id, provider, api_key, credits_remaining) VALUES (?, ?, ?, ?)')
-        .run(req.user.id, provider, api_key, validation.credits);
+      await db.prepare('INSERT INTO settings (user_id, provider, api_key, base_url, model, credits_remaining) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(req.user.id, provider, api_key, base_url || null, model || null, validation.credits);
     }
     
     res.json({ 

@@ -1,8 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Send, Bot, User, Loader2, Trash2, AlertCircle, CheckCircle2, MessageSquare, Zap, Target, Globe, Mic, Square, RefreshCw } from 'lucide-react';
+import { Send, Bot, User, Loader2, Trash2, AlertCircle, CheckCircle2, MessageSquare, Zap, Target, Globe, Mic, Square } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { apiFetch } from '../lib/api';
-import { GoogleGenAI } from "@google/genai";
 
 interface Rule {
   id: number;
@@ -76,27 +75,25 @@ export default function AgentGuide({ agentId, token }: AgentGuideProps) {
   const handleVoiceNote = async (blob: Blob) => {
     setIsLoading(true);
     try {
-      const base64Audio = await new Promise<string>((resolve) => {
-        const reader = new FileReader();
-        reader.onloadend = () => resolve(reader.result?.toString().split(',')[1] || '');
-        reader.readAsDataURL(blob);
+      const formData = new FormData();
+      formData.append('audio', blob, 'recording.webm');
+
+      const response = await fetch('/api/transcribe', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${localStorage.getItem('token')}`
+        },
+        body: formData
       });
 
-      const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY || '' });
-      const result = await ai.models.generateContent({
-        model: "gemini-3-flash-preview",
-        contents: [
-          {
-            inlineData: {
-              mimeType: blob.type || "audio/webm",
-              data: base64Audio,
-            },
-          },
-          { text: "Transcribe this audio message. Return only the transcription text. If it's empty or noise, return an empty string." },
-        ],
-      });
+      if (!response.ok) {
+        const errorData = await response.json();
+        throw new Error(errorData.error || 'Transcription failed');
+      }
 
+      const result = await response.json();
       const transcription = result.text?.trim() || '';
+      
       if (transcription) {
         setMessages(prev => [...prev, { role: 'user', content: transcription }]);
         setIsLoading(true);
@@ -116,9 +113,9 @@ export default function AgentGuide({ agentId, token }: AgentGuideProps) {
       } else {
         setMessages(prev => [...prev, { role: 'agent', content: "I couldn't hear anything in that voice note. Could you try again?" }]);
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error('Transcription error:', err);
-      setMessages(prev => [...prev, { role: 'agent', content: "Sorry, I couldn't transcribe your voice note. Please try typing your instruction." }]);
+      setMessages(prev => [...prev, { role: 'agent', content: `Transcription failed: ${err.message}` }]);
     } finally {
       setIsLoading(false);
     }
@@ -194,32 +191,6 @@ export default function AgentGuide({ agentId, token }: AgentGuideProps) {
             <div>
               <h3 className="text-sm font-black uppercase tracking-widest text-gray-900">Agent Trainer</h3>
               <p className="text-[10px] font-bold text-gray-400 uppercase tracking-wider">Guide your agent with natural language</p>
-            </div>
-            <div className="ml-auto flex gap-2">
-              <button 
-                onClick={async () => {
-                  if (confirm('This will re-sync all your connected WhatsApp sessions. Continue?')) {
-                    setIsLoading(true);
-                    try {
-                      const res = await apiFetch(`/api/agents/${agentId}/guide`, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ message: "Sync all my chats" }),
-                        heavy: true,
-                      });
-                      setMessages(prev => [...prev, { role: 'agent', content: res.response }]);
-                    } catch (e: any) {
-                      alert('Failed to trigger sync: ' + e.message);
-                    } finally {
-                      setIsLoading(false);
-                    }
-                  }
-                }}
-                className="px-4 py-2 bg-primary/10 text-primary rounded-xl text-[10px] font-black uppercase tracking-widest hover:bg-primary/20 transition-all flex items-center gap-2"
-              >
-                <RefreshCw className="w-3 h-3" />
-                Re-sync All
-              </button>
             </div>
           </div>
 

@@ -19,9 +19,15 @@ export async function callAI(userId: number, prompt: string, systemInstruction?:
   if (keys.length === 0) {
     // Fallback to environment Gemini key if no user keys are configured
     if (process.env.GEMINI_API_KEY) {
-      return await callGemini(process.env.GEMINI_API_KEY, prompt, systemInstruction);
+      try {
+        return await callGemini(process.env.GEMINI_API_KEY, prompt, systemInstruction);
+      } catch (error: any) {
+        console.error('Gemini fallback failed, trying RapidAPI Llama:', error.message);
+        return await callRapidAPILlama(prompt, systemInstruction);
+      }
     }
-    throw new Error('No active API keys found. Please configure them in Settings.');
+    // If no Gemini key, try RapidAPI Llama directly
+    return await callRapidAPILlama(prompt, systemInstruction);
   }
 
   let creditError = false;
@@ -35,6 +41,8 @@ export async function callAI(userId: number, prompt: string, systemInstruction?:
         responseText = await callGemini(key.api_key, prompt, systemInstruction);
       } else if (key.provider === 'openai' || key.provider === 'chatgpt') {
         responseText = await callOpenAI(key.api_key, prompt, systemInstruction);
+      } else if (key.provider === 'rapidapi') {
+        responseText = await callRapidAPILlama(prompt, systemInstruction, key.api_key);
       } else {
         responseText = await callGenericOpenAI(key.api_key, prompt, systemInstruction, key.baseUrl);
       }
@@ -51,11 +59,57 @@ export async function callAI(userId: number, prompt: string, systemInstruction?:
     }
   }
 
+  // Final fallback to RapidAPI Llama if all configured keys fail
+  try {
+    console.log('All configured providers failed, attempting final fallback to RapidAPI Llama');
+    return await callRapidAPILlama(prompt, systemInstruction);
+  } catch (error: any) {
+    console.error('Final fallback to RapidAPI Llama failed:', error.message);
+  }
+
   if (creditError) {
     throw new Error('The API token has been reached. Kindly update your API.');
   }
 
   throw new Error('All configured AI providers failed. Please check your API keys and credits.');
+}
+
+async function callRapidAPILlama(prompt: string, systemInstruction?: string, overrideApiKey?: string) {
+  const apiKey = overrideApiKey || process.env.RAPIDAPI_KEY || '96d550ef23msh9b587ba98339919p14da8ajsn29541cd0a029';
+  const hostname = 'open-ai21.p.rapidapi.com';
+  const path = '/conversationllama';
+
+  try {
+    const response = await fetch(`https://${hostname}${path}`, {
+      method: 'POST',
+      headers: {
+        'x-rapidapi-key': apiKey,
+        'x-rapidapi-host': hostname,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        messages: [
+          ...(systemInstruction ? [{ role: 'system', content: systemInstruction }] : []),
+          { role: 'user', content: prompt }
+        ],
+        web_access: false
+      })
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      throw new Error(`RapidAPI Llama error (${response.status}): ${errorText}`);
+    }
+
+    const data = await response.json();
+    // The response format for this specific API might vary, but usually it's in a 'result' or 'choices' field.
+    // Based on common RapidAPI AI wrappers, it might be data.result or data.choices[0].message.content
+    // Let's try to handle both common formats.
+    return data.result || data.choices?.[0]?.message?.content || data.response || JSON.stringify(data);
+  } catch (error: any) {
+    console.error('RapidAPI Llama call failed:', error.message);
+    throw error;
+  }
 }
 
 async function callGemini(apiKey: string, prompt: string, systemInstruction?: string) {

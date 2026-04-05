@@ -37,11 +37,7 @@ import { io } from 'socket.io-client';
 // import { GoogleGenAI } from '@google/genai';
 import QRCode from 'qrcode';
 
-import { GoogleGenAI } from '@google/genai';
 const socket = io();
-
-// Initialize Gemini
-const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY || '' });
 
 interface Conversation {
   id: number;
@@ -383,122 +379,6 @@ export default function Conversations({ token }: ConversationsProps) {
           }];
         });
       }
-
-      // --- AI Agent Logic (Frontend) ---
-      if (data.sender === 'contact' && data.is_autopilot === 1) {
-        console.log('AI automation triggered for conversation:', data.conversation_id);
-        
-        try {
-          // Fetch agent details for this session
-          const agentData = await apiFetch(`/api/agents/session/${data.session_id}`);
-          
-          let contents: any[] = [];
-          let base64Audio = '';
-          let audioBlob: Blob | null = null;
-
-          if (data.type === 'audio') {
-            const audioUrl = data.content.startsWith('http') ? data.content : `${window.location.origin}${data.content}`;
-            const response = await fetch(audioUrl);
-            audioBlob = await response.blob();
-            base64Audio = await new Promise<string>((resolve) => {
-              const reader = new FileReader();
-              reader.onloadend = () => resolve(reader.result?.toString().split(',')[1] || '');
-              reader.readAsDataURL(audioBlob!);
-            });
-            contents.push({
-              inlineData: {
-                mimeType: audioBlob.type || "audio/mpeg",
-                data: base64Audio,
-              },
-            });
-
-            // Automatically transcribe for UI
-            const transcriptionResult = await ai.models.generateContent({
-              model: "gemini-3-flash-preview",
-              contents: [
-                {
-                  inlineData: {
-                    mimeType: audioBlob.type || "audio/mpeg",
-                    data: base64Audio,
-                  },
-                },
-                { text: "Transcribe this audio message. Return only the transcription text. If it's empty or noise, return an empty string." },
-              ],
-            });
-            const transcription = transcriptionResult.text || '';
-            
-            // Update local message state with transcription
-            setMessages(prev => prev.map(m => (m.id === data.id) ? { ...m, transcription } : m));
-            
-            // Save transcription to DB
-            if (data.id) {
-              fetch(`/api/messages/${data.id}/transcription`, {
-                method: 'POST',
-                headers: { 
-                  'Authorization': `Bearer ${localStorage.getItem('token')}`,
-                  'Content-Type': 'application/json'
-                },
-                body: JSON.stringify({ transcription })
-              });
-            }
-          }
-
-          const prompt = `
-            You are ${agentData.name}. 
-            Your role: ${agentData.role}.
-            Your personality: ${agentData.personality}.
-            Company: ${agentData.brand_company}.
-            Product/Service: ${agentData.product_service}.
-            Objective: ${agentData.objective}.
-            Tone: ${agentData.tone}.
-            Playbook: ${agentData.playbook}.
-            
-            Knowledge Base:
-            ${agentData.knowledge_base}
-            ${agentData.trainingData}
-            
-            Customer Message: "${data.type === 'audio' ? '[Audio Message]' : data.content}"
-            
-            Respond as the agent. Keep it concise for WhatsApp.
-            CRITICAL: 
-            1. DO NOT repeat the customer's message back to them. Start your reply directly.
-            2. There should be nothing mentioned in the message that makes it seem like an auto-bot is replying. 
-            3. Do not use phrases like "I am an AI", "As a bot", or "Automated response". 
-            4. Keep the conversation human-like, organized, and address the user by name if known.
-            5. Always use Google Search to fetch real-time data if the customer asks about current events, prices, or any information that might be time-sensitive.
-          `;
-          contents.push({ text: prompt });
-
-          const result = await ai.models.generateContent({
-            model: "gemini-3-flash-preview",
-            contents: contents,
-            config: {
-              tools: [{ googleSearch: {} }] // Real-time data fetching
-            }
-          });
-
-          const aiResponse = result.text;
-
-          if (aiResponse) {
-            // Send the message back via the server
-            const formData = new FormData();
-            formData.append('sessionId', data.session_id.toString());
-            formData.append('jid', data.contact_number);
-            formData.append('text', aiResponse);
-            formData.append('type', 'text');
-
-            await fetch('/api/whatsapp/send', {
-              method: 'POST',
-              headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` },
-              body: formData,
-            });
-          }
-        } catch (err) {
-          console.error('AI Response Error:', err);
-        }
-      } else if (data.is_autopilot === 0) {
-        console.log('COPILOT RESTRICTION: No AI action taken for conversation:', data.conversation_id);
-      }
     });
 
     socket.on('unread_reset', (data) => {
@@ -627,38 +507,23 @@ export default function Conversations({ token }: ConversationsProps) {
     if (!selectedConversation || !currentConv) return;
     setIsSending(true);
     try {
-      const agentData = await apiFetch(`/api/agents/session/${currentConv.session_id}`);
       const lastMessage = messages[messages.length - 1]?.content || 'Hello';
       
-      const prompt = `
-        You are ${agentData.name}. 
-        Your role: ${agentData.role}.
-        Your personality: ${agentData.personality}.
-        Company: ${agentData.brand_company}.
-        Product/Service: ${agentData.product_service}.
-        Objective: ${agentData.objective}.
-        Tone: ${agentData.tone}.
-        Playbook: ${agentData.playbook}.
-        
-        Knowledge Base:
-        ${agentData.knowledge_base}
-        ${agentData.trainingData}
-        
-        Last Customer Message: "${lastMessage}"
-        
-        Generate a helpful response for the agent to send. Keep it concise for WhatsApp.
-        IMPORTANT: Use Google Search if you need real-time information to answer accurately.
-      `;
-
-      const result = await ai.models.generateContent({
-        model: "gemini-3-flash-preview",
-        contents: prompt,
-        config: {
-          tools: [{ googleSearch: {} }]
-        }
+      const response = await fetch('/api/ai/suggestion', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${localStorage.getItem('token')}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          sessionId: currentConv.session_id,
+          lastMessage
+        })
       });
-
-      setNewMessage(result.text || '');
+      
+      if (!response.ok) throw new Error('Failed to fetch suggestion');
+      const data = await response.json();
+      setNewMessage(data.suggestion || '');
     } catch (err) {
       console.error('Failed to generate AI suggestion:', err);
     } finally {
@@ -749,33 +614,36 @@ export default function Conversations({ token }: ConversationsProps) {
         reader.readAsDataURL(blob);
       });
 
-      const result = await ai.models.generateContent({
-        model: "gemini-3-flash-preview",
-        contents: [
-          {
-            inlineData: {
-              mimeType: blob.type || "audio/mp3",
-              data: base64Audio,
-            },
-          },
-          { text: "Transcribe this audio message. Return only the transcription text." },
-        ],
+      const transcribeResp = await fetch('/api/transcribe', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${localStorage.getItem('token')}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          audio: base64Audio,
+          mimeType: blob.type || "audio/mp3"
+        })
       });
 
-      const transcription = result.text || '';
+      if (!transcribeResp.ok) throw new Error('Transcription failed');
+      const data = await transcribeResp.json();
+      const transcription = data.text || '';
       
       // Update local state
       setMessages(prev => prev.map(m => m.id === messageId ? { ...m, transcription } : m));
       
       // Save to DB
-      await fetch(`/api/messages/${messageId}/transcription`, {
-        method: 'POST',
-        headers: { 
-          'Authorization': `Bearer ${localStorage.getItem('token')}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({ transcription })
-      });
+      if (messageId) {
+        await fetch(`/api/messages/${messageId}/transcription`, {
+          method: 'POST',
+          headers: { 
+            'Authorization': `Bearer ${localStorage.getItem('token')}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ transcription })
+        });
+      }
     } catch (err) {
       console.error('Failed to transcribe audio:', err);
     }

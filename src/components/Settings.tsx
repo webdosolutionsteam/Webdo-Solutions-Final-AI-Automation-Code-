@@ -17,6 +17,7 @@ const PROVIDERS = [
   { id: 'openai', name: 'OpenAI (GPT-4/3.5)' },
   { id: 'deepseek', name: 'Deepseek' },
   { id: 'chatgpt', name: 'ChatGPT Plus' },
+  { id: 'rapidapi', name: 'RapidAPI Llama' },
   { id: 'other', name: 'Other API' }
 ];
 
