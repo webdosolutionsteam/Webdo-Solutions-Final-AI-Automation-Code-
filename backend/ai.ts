@@ -13,14 +13,14 @@ export async function getActiveApiKeys(userId: number) {
   return await db.prepare("SELECT * FROM settings WHERE user_id = ? AND is_active = 1 AND status = 'active' ORDER BY id ASC").all(userId) as any[];
 }
 
-export async function callAI(userId: number, prompt: string, systemInstruction?: string) {
+export async function callAI(userId: number, prompt: string, systemInstruction?: string, media?: any) {
   const keys = await getActiveApiKeys(userId);
   
   if (keys.length === 0) {
     // Fallback to environment Gemini key if no user keys are configured
     if (process.env.GEMINI_API_KEY) {
       try {
-        return await callGemini(process.env.GEMINI_API_KEY, prompt, systemInstruction);
+        return await callGemini(process.env.GEMINI_API_KEY, prompt, systemInstruction, media);
       } catch (error: any) {
         console.error('Gemini fallback failed, trying RapidAPI Llama:', error.message);
         return await callRapidAPILlama(prompt, systemInstruction);
@@ -38,7 +38,7 @@ export async function callAI(userId: number, prompt: string, systemInstruction?:
       let responseText = '';
       
       if (key.provider === 'gemini') {
-        responseText = await callGemini(key.api_key, prompt, systemInstruction);
+        responseText = await callGemini(key.api_key, prompt, systemInstruction, media);
       } else if (key.provider === 'openai' || key.provider === 'chatgpt') {
         responseText = await callOpenAI(key.api_key, prompt, systemInstruction);
       } else if (key.provider === 'rapidapi') {
@@ -112,11 +112,12 @@ async function callRapidAPILlama(prompt: string, systemInstruction?: string, ove
   }
 }
 
-async function callGemini(apiKey: string, prompt: string, systemInstruction?: string) {
+async function callGemini(apiKey: string, prompt: string, systemInstruction?: string, media?: any) {
   const ai = new GoogleGenAI({ apiKey });
+  const contents = media ? { parts: [{ text: prompt }, media] } : prompt;
   const response = await ai.models.generateContent({
     model: "gemini-3-flash-preview",
-    contents: prompt,
+    contents: contents,
     config: {
       systemInstruction: systemInstruction,
     },

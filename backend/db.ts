@@ -34,11 +34,14 @@ const sqliteConfig = {
 let currentDb = knex(isMySQL ? mysqlConfig : sqliteConfig);
 
 // Proxy to allow dynamic switching of the knex instance
-const dbProxy = new Proxy({} as any, {
+const dbProxy = new Proxy(() => {}, {
   get(_, prop) {
     return (currentDb as any)[prop];
+  },
+  apply(_, thisArg, argArray) {
+    return (currentDb as any)(...argArray);
   }
-});
+}) as any;
 
 // Initialize tables
 async function initDb() {
