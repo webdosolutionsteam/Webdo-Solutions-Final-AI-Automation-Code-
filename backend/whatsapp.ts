@@ -12,7 +12,7 @@ import { Boom } from '@hapi/boom';
 import pino from 'pino';
 import path from 'path';
 import fs from 'fs';
-import db from './db.js';
+import { firestore } from './db.js';
 import { callAI } from './ai.js';
 import { Server as SocketIOServer } from 'socket.io';
 
@@ -22,7 +22,7 @@ interface SessionManager {
   [key: string]: WASocket;
 }
 
-const sessions: SessionManager = {};
+export const sessions: SessionManager = {};
 
 // Ensure uploads directory exists
 const uploadsDir = path.join(process.cwd(), 'uploads');
@@ -73,7 +73,7 @@ export async function connectToWhatsApp(sessionId: string, io: SocketIOServer) {
         if (fs.existsSync(sessionDir)) {
           fs.rmSync(sessionDir, { recursive: true, force: true });
         }
-        await db.prepare('UPDATE whatsapp_sessions SET status = ?, number = NULL WHERE id = ?').run('disconnected', sessionId);
+        await firestore.collection('whatsapp_sessions').doc(sessionId).update({ status: 'disconnected', number: null });
         io.emit('connection_status', { sessionId, status: 'disconnected' });
         delete sessions[sessionId];
       }
@@ -82,9 +82,20 @@ export async function connectToWhatsApp(sessionId: string, io: SocketIOServer) {
       const number = sock.user?.id.split(':')[0];
       
       // Handle UNIQUE constraint: Clear this number from any other session first
-      await db.prepare('UPDATE whatsapp_sessions SET number = NULL WHERE number = ? AND id != ?').run(number, sessionId);
+      const otherSessions = await firestore.collection('whatsapp_sessions')
+        .where('number', '==', number)
+        .get();
       
-      await db.prepare('UPDATE whatsapp_sessions SET status = ?, number = ? WHERE id = ?').run('connected', number, sessionId);
+      const batch = firestore.batch();
+      otherSessions.docs.forEach(d => {
+        if (d.id !== sessionId) {
+          batch.update(d.ref, { number: null });
+        }
+      });
+      
+      batch.update(firestore.collection('whatsapp_sessions').doc(sessionId), { status: 'connected', number });
+      await batch.commit();
+
       io.emit('connection_status', { sessionId, status: 'connected', number });
       
       // Check for unreplied messages on connection
@@ -99,31 +110,44 @@ export async function connectToWhatsApp(sessionId: string, io: SocketIOServer) {
     io.emit('sync_status', { sessionId, status: 'syncing', progress: 0, message: 'Syncing contacts...' });
     
     try {
-      // Sync contacts in a single transaction for speed
-      await db.exec('BEGIN TRANSACTION');
-      const insertContact = await db.prepare('INSERT OR REPLACE INTO contacts (session_id, jid, name, number) VALUES (?, ?, ?, ?)');
+      // Sync contacts
+      const contactBatch = firestore.batch();
       for (const contact of contacts) {
         const number = contact.id.split('@')[0];
         let name = contact.name || contact.verifiedName || null;
         
         if (!name) {
-          const globalName = await db.prepare('SELECT name FROM contacts WHERE jid = ? AND name IS NOT NULL LIMIT 1').get(contact.id) as any;
-          if (globalName) name = globalName.name;
+          const globalSnapshot = await firestore.collection('contacts')
+            .where('jid', '==', contact.id)
+            .limit(1)
+            .get();
+          if (!globalSnapshot.empty) name = globalSnapshot.docs[0].data().name;
         }
         
-        await insertContact.run(sessionId, contact.id, name, number);
+        const contactRef = firestore.collection('contacts').doc(`${sessionId}_${contact.id}`);
+        contactBatch.set(contactRef, {
+          session_id: sessionId,
+          jid: contact.id,
+          name,
+          number
+        }, { merge: true });
       }
-      await db.exec('COMMIT');
+      await contactBatch.commit();
 
       // Sync chats (conversations)
       io.emit('sync_status', { sessionId, status: 'syncing', progress: 5, message: 'Syncing chats...' });
-      await db.exec('BEGIN TRANSACTION');
-      const insertConv = await db.prepare('INSERT OR IGNORE INTO conversations (session_id, contact_number, contact_name, last_message_at) VALUES (?, ?, ?, ?)');
+      const convBatch = firestore.batch();
       for (const chat of chats) {
         if (chat.id === 'status@broadcast') continue;
-        await insertConv.run(sessionId, chat.id, chat.name || null, new Date().toISOString());
+        const convRef = firestore.collection('conversations').doc(`${sessionId}_${chat.id}`);
+        convBatch.set(convRef, {
+          session_id: sessionId,
+          contact_number: chat.id,
+          contact_name: chat.name || null,
+          last_message_at: new Date().toISOString()
+        }, { merge: true });
       }
-      await db.exec('COMMIT');
+      await convBatch.commit();
 
       // Sync messages/conversations
       io.emit('sync_status', { sessionId, status: 'syncing', progress: 10, message: 'Syncing messages...' });
@@ -131,11 +155,10 @@ export async function connectToWhatsApp(sessionId: string, io: SocketIOServer) {
       let processed = 0;
       const total = messages.length;
       
-      // Process messages in chunks to avoid blocking too long and allow progress updates
+      // Process messages in chunks
       const chunkSize = 50;
       for (let i = 0; i < messages.length; i += chunkSize) {
         const chunk = messages.slice(i, i + chunkSize);
-        await db.exec('BEGIN TRANSACTION');
         for (const msg of chunk) {
           if (msg.key.remoteJid === 'status@broadcast') continue;
           if (msg.message) {
@@ -143,7 +166,6 @@ export async function connectToWhatsApp(sessionId: string, io: SocketIOServer) {
           }
           processed++;
         }
-        await db.exec('COMMIT');
         
         const progress = Math.min(10 + Math.round((processed / total) * 90), 99);
         io.emit('sync_status', { sessionId, status: 'syncing', progress, message: `Syncing messages (${processed}/${total})...` });
@@ -152,49 +174,63 @@ export async function connectToWhatsApp(sessionId: string, io: SocketIOServer) {
       io.emit('sync_status', { sessionId, status: 'completed', progress: 100 });
     } catch (error) {
       console.error(`Error during history sync for session ${sessionId}:`, error);
-      await db.exec('ROLLBACK').catch(() => {});
       io.emit('sync_status', { sessionId, status: 'error', message: 'Sync failed. Please try again.' });
     }
   });
 
   sock.ev.on('chats.upsert', async (chats) => {
-    const insertConv = await db.prepare('INSERT OR IGNORE INTO conversations (session_id, contact_number, contact_name, last_message_at) VALUES (?, ?, ?, ?)');
+    const batch = firestore.batch();
     for (const chat of chats) {
-      // Skip status updates
       if (chat.id === 'status@broadcast') continue;
-      
-      const number = chat.id.split('@')[0];
-      await insertConv.run(sessionId, chat.id, chat.name || null, new Date().toISOString());
+      const convRef = firestore.collection('conversations').doc(`${sessionId}_${chat.id}`);
+      batch.set(convRef, {
+        session_id: sessionId,
+        contact_number: chat.id,
+        contact_name: chat.name || null,
+        last_message_at: new Date().toISOString()
+      }, { merge: true });
     }
+    await batch.commit();
   });
 
   sock.ev.on('chats.update', async (updates) => {
-    const updateConv = await db.prepare('UPDATE conversations SET contact_name = COALESCE(?, contact_name) WHERE session_id = ? AND contact_number = ?');
     for (const update of updates) {
       if (update.name) {
-        await updateConv.run(update.name, sessionId, update.id);
+        await firestore.collection('conversations').doc(`${sessionId}_${update.id}`).update({
+          contact_name: update.name
+        });
       }
     }
   });
 
   sock.ev.on('contacts.upsert', async (contacts) => {
-    const insertContact = await db.prepare('INSERT OR REPLACE INTO contacts (session_id, jid, name, number) VALUES (?, ?, ?, ?)');
-    const updateConv = await db.prepare('UPDATE conversations SET contact_name = ? WHERE session_id = ? AND contact_number = ?');
+    const batch = firestore.batch();
     for (const contact of contacts) {
       const number = contact.id.split('@')[0];
       let name = contact.name || contact.verifiedName || null;
       
-      // FORCEFUL GLOBAL NAME RETRIEVAL
       if (!name) {
-        const globalName = await db.prepare('SELECT name FROM contacts WHERE jid = ? AND name IS NOT NULL LIMIT 1').get(contact.id) as any;
-        if (globalName) name = globalName.name;
+        const globalSnapshot = await firestore.collection('contacts')
+          .where('jid', '==', contact.id)
+          .limit(1)
+          .get();
+        if (!globalSnapshot.empty) name = globalSnapshot.docs[0].data().name;
       }
 
-      await insertContact.run(sessionId, contact.id, name, number);
+      const contactRef = firestore.collection('contacts').doc(`${sessionId}_${contact.id}`);
+      batch.set(contactRef, {
+        session_id: sessionId,
+        jid: contact.id,
+        name,
+        number
+      }, { merge: true });
+
       if (name) {
-        await updateConv.run(name, sessionId, contact.id);
+        const convRef = firestore.collection('conversations').doc(`${sessionId}_${contact.id}`);
+        batch.update(convRef, { contact_name: name });
       }
     }
+    await batch.commit();
   });
 
   sock.ev.on('messages.upsert', async (m) => {
@@ -296,10 +332,10 @@ async function saveMessage(sessionId: string, sock: WASocket, msg: proto.IWebMes
       
       // Auto-transcribe audio
       try {
-        const session = await db.prepare('SELECT user_id FROM whatsapp_sessions WHERE id = ?').get(sessionId) as any;
-        if (session) {
+        const sessionDoc = await firestore.collection('whatsapp_sessions').doc(sessionId).get();
+        if (sessionDoc.exists) {
           const base64Audio = buffer!.toString('base64');
-          const transcription = await callAI(session.user_id, "Transcribe this audio message. Return only the transcription text. If it's empty or noise, return an empty string.", "", {
+          const transcription = await callAI(sessionDoc.data()?.user_id, "Transcribe this audio message. Return only the transcription text. If it's empty or noise, return an empty string.", "", {
             inlineData: {
               mimeType: "audio/mpeg",
               data: base64Audio
@@ -351,118 +387,117 @@ async function saveMessage(sessionId: string, sock: WASocket, msg: proto.IWebMes
   if (!text) return null;
 
   // Get or create conversation
-  let conversation = await db.prepare('SELECT * FROM conversations WHERE session_id = ? AND contact_number = ?').get(sessionId, from) as any;
+  const convSnapshot = await firestore.collection('conversations')
+    .where('session_id', '==', sessionId)
+    .where('contact_number', '==', from)
+    .limit(1)
+    .get();
   
-  // FORCEFUL GLOBAL RETRIEVAL: Check if this number was saved or named in ANY other session or contact list
-  const globalContact = await db.prepare(`
-    SELECT 
-      (SELECT name FROM contacts WHERE jid = ? AND name IS NOT NULL LIMIT 1) as contact_name_from_contacts,
-      (SELECT contact_name FROM conversations WHERE contact_number = ? AND contact_name IS NOT NULL LIMIT 1) as contact_name_from_convs,
-      (SELECT MAX(is_saved) FROM conversations WHERE contact_number = ?) as is_saved,
-      (SELECT MAX(is_ordered) FROM conversations WHERE contact_number = ?) as is_ordered,
-      (SELECT MAX(is_rated) FROM conversations WHERE contact_number = ?) as is_rated,
-      (SELECT MAX(is_audited) FROM conversations WHERE contact_number = ?) as is_audited,
-      (SELECT MIN(is_autopilot) FROM conversations WHERE contact_number = ?) as is_autopilot
-  `).get(from, from, from, from, from, from, from) as any;
+  // FORCEFUL GLOBAL RETRIEVAL
+  const globalContactsSnapshot = await firestore.collection('contacts').where('jid', '==', from).get();
+  const globalConvsSnapshot = await firestore.collection('conversations').where('contact_number', '==', from).get();
+  
+  let contactName = msg.pushName || null;
+  let is_saved = 0, is_ordered = 0, is_rated = 0, is_audited = 0, is_autopilot = 1;
 
-  const contactName = globalContact?.contact_name_from_contacts || globalContact?.contact_name_from_convs || msg.pushName || null;
+  globalContactsSnapshot.docs.forEach(d => { if (d.data().name) contactName = d.data().name; });
+  globalConvsSnapshot.docs.forEach(d => {
+    const data = d.data();
+    if (data.contact_name) contactName = data.contact_name;
+    is_saved = Math.max(is_saved, data.is_saved || 0);
+    is_ordered = Math.max(is_ordered, data.is_ordered || 0);
+    is_rated = Math.max(is_rated, data.is_rated || 0);
+    is_audited = Math.max(is_audited, data.is_audited || 0);
+    if (data.is_autopilot !== undefined) is_autopilot = Math.min(is_autopilot, data.is_autopilot);
+  });
 
-  if (!conversation) {
-    const result = await db.prepare(`
-      INSERT INTO conversations (
-        session_id, contact_number, unread_count, contact_name, 
-        is_saved, is_ordered, is_rated, is_audited, is_autopilot
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      sessionId, 
-      from, 
-      msg.key.fromMe ? 0 : 1,
-      contactName,
-      globalContact?.is_saved || 0,
-      globalContact?.is_ordered || 0,
-      globalContact?.is_rated || 0,
-      globalContact?.is_audited || 0,
-      globalContact?.is_autopilot !== undefined && globalContact.is_autopilot !== null ? globalContact.is_autopilot : 1
-    );
-    conversation = { id: result.lastInsertRowid };
+  let conversationId;
+  let unread_count = 0;
+
+  if (convSnapshot.empty) {
+    unread_count = msg.key.fromMe ? 0 : 1;
+    const result = await firestore.collection('conversations').add({
+      session_id: sessionId,
+      contact_number: from,
+      unread_count,
+      contact_name: contactName,
+      is_saved,
+      is_ordered,
+      is_rated,
+      is_audited,
+      is_autopilot,
+      last_message_at: new Date(Number(msg.messageTimestamp) * 1000).toISOString()
+    });
+    conversationId = result.id;
   } else {
-    // Update existing conversation with global data if it's missing or outdated
-    if (!conversation.contact_name && contactName) {
-      await db.prepare('UPDATE conversations SET contact_name = ? WHERE id = ?').run(contactName, conversation.id);
-    }
-    // Forcefully sync flags from global state if they are more "advanced"
-    if (globalContact) {
-      await db.prepare(`
-        UPDATE conversations SET 
-          is_saved = MAX(is_saved, ?),
-          is_ordered = MAX(is_ordered, ?),
-          is_rated = MAX(is_rated, ?),
-          is_audited = MAX(is_audited, ?)
-        WHERE id = ?
-      `).run(
-        globalContact.is_saved || 0,
-        globalContact.is_ordered || 0,
-        globalContact.is_rated || 0,
-        globalContact.is_audited || 0,
-        conversation.id
-      );
-    }
+    const convDoc = convSnapshot.docs[0];
+    conversationId = convDoc.id;
+    unread_count = convDoc.data().unread_count || 0;
+    
+    const updates: any = {};
+    if (!convDoc.data().contact_name && contactName) updates.contact_name = contactName;
+    updates.is_saved = Math.max(convDoc.data().is_saved || 0, is_saved);
+    updates.is_ordered = Math.max(convDoc.data().is_ordered || 0, is_ordered);
+    updates.is_rated = Math.max(convDoc.data().is_rated || 0, is_rated);
+    updates.is_audited = Math.max(convDoc.data().is_audited || 0, is_audited);
     
     if (!msg.key.fromMe && shouldEmit) {
-      await db.prepare('UPDATE conversations SET unread_count = unread_count + 1 WHERE id = ?').run(conversation.id);
+      updates.unread_count = unread_count + 1;
+      unread_count++;
     }
-  }
-
-  // Update contact name if available in pushName
-  if (!msg.key.fromMe && msg.pushName) {
-    await db.prepare('UPDATE conversations SET contact_name = ? WHERE id = ?').run(msg.pushName, conversation.id);
-  } else if (conversation && !conversation.contact_name && !msg.key.fromMe) {
-    // Try to fetch from contacts table if we synced it before
-    const contact = await db.prepare('SELECT name FROM contacts WHERE session_id = ? AND jid = ?').get(sessionId, from) as any;
-    if (contact && contact.name) {
-      await db.prepare('UPDATE conversations SET contact_name = ? WHERE id = ?').run(contact.name, conversation.id);
+    
+    if (Object.keys(updates).length > 0) {
+      await convDoc.ref.update(updates);
     }
   }
 
   // Check if message already exists to avoid duplicates
   const timestamp = new Date(Number(msg.messageTimestamp) * 1000).toISOString();
-  const existing = await db.prepare('SELECT * FROM messages WHERE conversation_id = ? AND content = ? AND created_at = ?').get(
-    conversation.id, 
-    text, 
-    timestamp
-  );
+  const existingSnapshot = await firestore.collection('messages')
+    .where('conversation_id', '==', conversationId)
+    .where('content', '==', text)
+    .where('created_at', '==', timestamp)
+    .limit(1)
+    .get();
 
-  if (!existing) {
-    const msgResult = await db.prepare('INSERT INTO messages (conversation_id, sender, content, type, created_at, transcription) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(conversation.id, msg.key.fromMe ? 'agent' : 'contact', text, type, timestamp, (msg as any).transcription || null);
-    const messageId = msgResult.lastInsertRowid;
+  if (existingSnapshot.empty) {
+    const msgResult = await firestore.collection('messages').add({
+      conversation_id: conversationId,
+      sender: msg.key.fromMe ? 'agent' : 'contact',
+      content: text,
+      type,
+      created_at: timestamp,
+      transcription: (msg as any).transcription || null
+    });
     
-    await db.prepare('UPDATE conversations SET last_message_at = ? WHERE id = ?')
-      .run(timestamp, conversation.id);
+    await firestore.collection('conversations').doc(conversationId).update({
+      last_message_at: timestamp
+    });
 
     // Emit event for real-time updates
     if (shouldEmit) {
-      const updatedConv = await db.prepare('SELECT * FROM conversations WHERE id = ?').get(conversation.id) as any;
+      const updatedConvDoc = await firestore.collection('conversations').doc(conversationId).get();
+      const updatedConv = updatedConvDoc.data();
       io.emit('new_message', {
-        id: messageId,
-        conversation_id: conversation.id,
+        id: msgResult.id,
+        conversation_id: conversationId,
         session_id: sessionId,
         sender: msg.key.fromMe ? 'agent' : 'contact',
         content: text,
         type,
         created_at: timestamp,
         transcription: (msg as any).transcription || null,
-        unread_count: updatedConv.unread_count,
-        contact_name: updatedConv.contact_name,
-        contact_number: updatedConv.contact_number,
-        is_saved: updatedConv.is_saved,
-        is_ordered: updatedConv.is_ordered,
-        is_rated: updatedConv.is_rated,
-        is_audited: updatedConv.is_audited,
-        is_autopilot: updatedConv.is_autopilot
+        unread_count: updatedConv?.unread_count,
+        contact_name: updatedConv?.contact_name,
+        contact_number: updatedConv?.contact_number,
+        is_saved: updatedConv?.is_saved,
+        is_ordered: updatedConv?.is_ordered,
+        is_rated: updatedConv?.is_rated,
+        is_audited: updatedConv?.is_audited,
+        is_autopilot: updatedConv?.is_autopilot
       });
     }
-    return { id: messageId, conversationId: conversation.id, text, type, timestamp };
+    return { id: msgResult.id, conversationId, text, type, timestamp };
   }
   return null;
 }
@@ -479,9 +514,15 @@ async function handleIncomingMessage(sessionId: string, sock: WASocket, msg: pro
 
   // --- Rule-based Logic ---
   try {
-    const session = await db.prepare('SELECT agent_id FROM whatsapp_sessions WHERE id = ?').get(sessionId) as any;
-    if (session && session.agent_id) {
-      const rules = await db.prepare('SELECT * FROM agent_rules WHERE agent_id = ? AND is_active = 1').all(session.agent_id) as any[];
+    const sessionDoc = await firestore.collection('whatsapp_sessions').doc(sessionId).get();
+    if (sessionDoc.exists && sessionDoc.data()?.agent_id) {
+      const agentId = sessionDoc.data()?.agent_id;
+      const rulesSnapshot = await firestore.collection('agent_rules')
+        .where('agent_id', '==', agentId)
+        .where('is_active', '==', 1)
+        .get();
+      
+      const rules = rulesSnapshot.docs.map(doc => doc.data());
       
       for (const rule of rules) {
         let triggered = false;
@@ -510,34 +551,38 @@ async function handleIncomingMessage(sessionId: string, sock: WASocket, msg: pro
   }
 
   // Check if autopilot is enabled for this conversation
-  const conversation = await db.prepare('SELECT * FROM conversations WHERE id = ?').get(savedMsg.conversationId) as any;
-  if (conversation && conversation.is_autopilot) {
-    await processAIResponse(sessionId, sock, conversation, savedMsg.text, io);
+  const conversationDoc = await firestore.collection('conversations').doc(savedMsg.conversationId).get();
+  if (conversationDoc.exists && conversationDoc.data()?.is_autopilot) {
+    await processAIResponse(sessionId, sock, { id: conversationDoc.id, ...conversationDoc.data() }, savedMsg.text, io);
   }
 }
 
 async function checkUnrepliedMessages(sessionId: string, sock: WASocket, io: SocketIOServer) {
   console.log(`Checking for unreplied messages in session ${sessionId}`);
   try {
-    // Find conversations where the last message is from the contact and autopilot is on
-    const unrepliedConvs = await db.prepare(`
-      SELECT c.* 
-      FROM conversations c
-      JOIN messages m ON m.conversation_id = c.id
-      WHERE c.session_id = ? 
-        AND c.is_autopilot = 1
-        AND m.id = (SELECT id FROM messages WHERE conversation_id = c.id ORDER BY created_at DESC LIMIT 1)
-        AND m.sender = 'contact'
-    `).all(sessionId) as any[];
+    // Find conversations where autopilot is on
+    const snapshot = await firestore.collection('conversations')
+      .where('session_id', '==', sessionId)
+      .where('is_autopilot', '==', 1)
+      .get();
+    
+    const conversations = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })) as any[];
 
-    console.log(`Found ${unrepliedConvs.length} unreplied conversations for session ${sessionId}`);
-
-    for (const conv of unrepliedConvs) {
-      const lastMessage = await db.prepare('SELECT content FROM messages WHERE conversation_id = ? ORDER BY created_at DESC LIMIT 1').get(conv.id) as any;
-      if (lastMessage) {
-        await processAIResponse(sessionId, sock, conv, lastMessage.content, io);
-        // Small delay between replies
-        await new Promise(resolve => setTimeout(resolve, 2000));
+    for (const conv of conversations) {
+      // Get last message
+      const msgSnapshot = await firestore.collection('messages')
+        .where('conversation_id', '==', conv.id)
+        .orderBy('created_at', 'desc')
+        .limit(1)
+        .get();
+      
+      if (!msgSnapshot.empty) {
+        const lastMsg = msgSnapshot.docs[0].data();
+        if (lastMsg.sender === 'contact') {
+          await processAIResponse(sessionId, sock, conv, lastMsg.content, io);
+          // Small delay between replies
+          await new Promise(resolve => setTimeout(resolve, 2000));
+        }
       }
     }
   } catch (error) {
@@ -547,14 +592,16 @@ async function checkUnrepliedMessages(sessionId: string, sock: WASocket, io: Soc
 
 async function processAIResponse(sessionId: string, sock: WASocket, conversation: any, userMessage: string, io: SocketIOServer) {
   try {
-    const session = await db.prepare('SELECT user_id, agent_id FROM whatsapp_sessions WHERE id = ?').get(sessionId) as any;
-    if (!session || !session.user_id) return;
+    const sessionDoc = await firestore.collection('whatsapp_sessions').doc(sessionId).get();
+    if (!sessionDoc.exists || !sessionDoc.data()?.user_id) return;
+    const session = sessionDoc.data();
 
-    const agent = await db.prepare('SELECT * FROM agents WHERE id = ?').get(session.agent_id) as any;
-    if (!agent) return;
+    const agentDoc = await firestore.collection('agents').doc(session?.agent_id).get();
+    if (!agentDoc.exists) return;
+    const agent = agentDoc.data();
 
-    const trainingFiles = await db.prepare('SELECT content FROM training_files WHERE agent_id = ?').all(agent.id) as any[];
-    const trainingData = trainingFiles.map(f => f.content).join('\n\n');
+    const trainingSnapshot = await firestore.collection('training_files').where('agent_id', '==', agentDoc.id).get();
+    const trainingData = trainingSnapshot.docs.map(doc => doc.data().content).join('\n\n');
 
     const contactName = conversation.contact_name;
     let nameInstruction = "";
@@ -565,16 +612,16 @@ async function processAIResponse(sessionId: string, sock: WASocket, conversation
     }
 
     const systemInstruction = `
-      You are ${agent.name}, an AI agent with the following personality: ${agent.personality}.
-      Your role is: ${agent.role}.
-      Objective: ${agent.objective}.
-      Tone: ${agent.tone}.
-      Strategy: ${agent.strategy}.
+      You are ${agent?.name}, an AI agent with the following personality: ${agent?.personality}.
+      Your role is: ${agent?.role}.
+      Objective: ${agent?.objective}.
+      Tone: ${agent?.tone}.
+      Strategy: ${agent?.strategy}.
       
       ${nameInstruction}
       
       Knowledge Base:
-      ${agent.knowledge_base}
+      ${agent?.knowledge_base}
       
       Additional Training Data:
       ${trainingData}
@@ -587,21 +634,28 @@ async function processAIResponse(sessionId: string, sock: WASocket, conversation
       4. Keep the conversation human-like, organized, and address the user by name if known.
     `;
 
-    const aiResponse = await callAI(session.user_id, userMessage, systemInstruction);
+    const aiResponse = await callAI(session?.user_id, userMessage, systemInstruction);
     
     // Send message via WhatsApp
     await sock.sendMessage(conversation.contact_number, { text: aiResponse });
 
     // Save to DB
     const timestamp = new Date().toISOString();
-    const msgResult = await db.prepare('INSERT INTO messages (conversation_id, sender, content, type, created_at) VALUES (?, ?, ?, ?, ?)')
-      .run(conversation.id, 'agent', aiResponse, 'text', timestamp);
+    const msgResult = await firestore.collection('messages').add({
+      conversation_id: conversation.id,
+      sender: 'agent',
+      content: aiResponse,
+      type: 'text',
+      created_at: timestamp
+    });
     
-    await db.prepare('UPDATE conversations SET last_message_at = ? WHERE id = ?').run(timestamp, conversation.id);
+    await firestore.collection('conversations').doc(conversation.id).update({
+      last_message_at: timestamp
+    });
 
     // Emit to UI
     io.emit('new_message', {
-      id: msgResult.lastInsertRowid,
+      id: msgResult.id,
       conversation_id: conversation.id,
       session_id: sessionId,
       sender: 'agent',
@@ -636,12 +690,13 @@ export async function syncWhatsAppHistory(sessionId: string, io: SocketIOServer)
   io.emit('sync_status', { sessionId, status: 'syncing', progress: 0, message: 'Refreshing data...' });
 
   try {
-    // Since Baileys is event-driven and doesn't have a simple "fetch all chats" method,
-    // we'll emit a completion status to refresh the UI.
-    // Real sync happens automatically via events.
+    const snapshot = await firestore.collection('conversations')
+      .where('session_id', '==', sessionId)
+      .orderBy('last_message_at', 'desc')
+      .limit(10)
+      .get();
     
-    // We can try to fetch some recent messages for active conversations to "force" an update
-    const conversations = await db.prepare('SELECT contact_number FROM conversations WHERE session_id = ? ORDER BY last_message_at DESC LIMIT 10').all(sessionId) as any[];
+    const conversations = snapshot.docs.map(doc => doc.data());
     
     let processed = 0;
     const total = conversations.length || 1;

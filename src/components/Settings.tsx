@@ -13,12 +13,7 @@ interface ApiSetting {
 }
 
 const PROVIDERS = [
-  { id: 'claude', name: 'Claude (Anthropic)' },
-  { id: 'openai', name: 'OpenAI (GPT-4/3.5)' },
-  { id: 'deepseek', name: 'Deepseek' },
-  { id: 'chatgpt', name: 'ChatGPT Plus' },
-  { id: 'rapidapi', name: 'RapidAPI Llama' },
-  { id: 'other', name: 'Other API' }
+  { id: 'deepseek', name: 'Deepseek' }
 ];
 
 export default function Settings() {
@@ -133,8 +128,8 @@ export default function Settings() {
               <Key className="w-5 h-5 text-blue-500" />
             </div>
             <div>
-              <h2 className="text-lg font-semibold text-gray-900 dark:text-white">API Configurations</h2>
-              <p className="text-sm text-gray-500">Add multiple keys for automatic failover.</p>
+              <h2 className="text-lg font-semibold text-gray-900 dark:text-white">API Configuration</h2>
+              <p className="text-sm text-gray-500">Configure your DeepSeek API key.</p>
             </div>
           </div>
 
@@ -213,12 +208,12 @@ export default function Settings() {
           <h2 className="text-lg font-semibold text-gray-900 dark:text-white mb-4">System Information</h2>
           <div className="grid grid-cols-2 gap-4">
             <div className="p-4 rounded-xl bg-gray-50 dark:bg-white/5 border border-gray-100 dark:border-white/10">
-              <p className="text-xs text-gray-500 mb-1">Failover Logic</p>
-              <p className="text-sm font-medium text-gray-900 dark:text-white">Enabled (Sequential)</p>
+              <p className="text-xs text-gray-500 mb-1">AI Provider</p>
+              <p className="text-sm font-medium text-gray-900 dark:text-white">DeepSeek (Fixed)</p>
             </div>
             <div className="p-4 rounded-xl bg-gray-50 dark:bg-white/5 border border-gray-100 dark:border-white/10">
               <p className="text-xs text-gray-500 mb-1">Default Model</p>
-              <p className="text-sm font-medium text-gray-900 dark:text-white">Gemini Flash (Built-in)</p>
+              <p className="text-sm font-medium text-gray-900 dark:text-white">DeepSeek Chat</p>
             </div>
           </div>
         </section>

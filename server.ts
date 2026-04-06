@@ -11,13 +11,13 @@ import jwt from 'jsonwebtoken';
 import multer from 'multer';
 import fs from 'fs';
 import { createRequire } from 'module';
-import db, { initDb } from './backend/db.js';
+import { firestore } from './backend/db.js';
 
 const require = createRequire(import.meta.url);
 const pdf = require('pdf-parse');
 const mammoth = require('mammoth');
 import { callAI, interpretGuidance } from './backend/ai.js';
-import { connectToWhatsApp, getSession, syncWhatsAppHistory } from './backend/whatsapp.js';
+import { connectToWhatsApp, getSession, syncWhatsAppHistory, sessions } from './backend/whatsapp.js';
 
 dotenv.config();
 
@@ -65,8 +65,8 @@ const authenticateToken = async (req: any, res: any, next: any) => {
     }
     
     // Verify user still exists in DB
-    const userExists = await db.prepare('SELECT id FROM users WHERE id = ?').get(user.id);
-    if (!userExists) {
+    const userDoc = await firestore.collection('users').doc(user.id).get();
+    if (!userDoc.exists) {
       console.warn('Authentication failed: User no longer exists');
       return res.sendStatus(403);
     }
@@ -79,9 +79,16 @@ const authenticateToken = async (req: any, res: any, next: any) => {
 // --- Auth Routes ---
 app.post('/api/auth/login', async (req, res) => {
   const { username, password } = req.body;
-  const user = await db.prepare('SELECT * FROM users WHERE username = ?').get(username) as any;
+  const snapshot = await firestore.collection('users').where('username', '==', username).limit(1).get();
+  
+  if (snapshot.empty) {
+    return res.status(401).json({ error: 'Invalid credentials' });
+  }
 
-  if (!user || !bcrypt.compareSync(password, user.password)) {
+  const userDoc = snapshot.docs[0];
+  const user = { id: userDoc.id, ...userDoc.data() } as any;
+
+  if (!bcrypt.compareSync(password, user.password)) {
     return res.status(401).json({ error: 'Invalid credentials' });
   }
 
@@ -97,13 +104,14 @@ app.post('/api/auth/reset-password', async (req, res) => {
     return res.status(403).json({ error: 'Invalid security pin' });
   }
 
-  const user = await db.prepare('SELECT id FROM users WHERE username = ?').get(username) as any;
-  if (!user) {
+  const snapshot = await firestore.collection('users').where('username', '==', username).limit(1).get();
+  if (snapshot.empty) {
     return res.status(404).json({ error: 'User not found' });
   }
 
+  const userDoc = snapshot.docs[0];
   const hashedPassword = bcrypt.hashSync(newPassword, 10);
-  await db.prepare('UPDATE users SET password = ? WHERE id = ?').run(hashedPassword, user.id);
+  await userDoc.ref.update({ password: hashedPassword });
   
   res.json({ success: true, message: 'Password reset successfully' });
 });
@@ -122,7 +130,8 @@ const validateApiKey = async (provider: string, apiKey: string) => {
 
 app.get('/api/settings', authenticateToken, async (req: any, res) => {
   try {
-    const settings = await db.prepare('SELECT * FROM settings WHERE user_id = ?').all(req.user.id);
+    const snapshot = await firestore.collection('settings').where('user_id', '==', req.user.id).get();
+    const settings = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
     res.json(settings);
   } catch (error) {
     res.status(500).json({ error: 'Failed to fetch settings' });
@@ -143,13 +152,33 @@ app.post('/api/settings', authenticateToken, async (req: any, res) => {
       return res.status(400).json({ error: 'Invalid API key format' });
     }
 
-    const existing = await db.prepare('SELECT id FROM settings WHERE user_id = ? AND provider = ?').get(req.user.id, provider) as any;
-    if (existing) {
-      await db.prepare("UPDATE settings SET api_key = ?, base_url = ?, model = ?, is_active = 1, status = 'active', credits_remaining = ? WHERE id = ?")
-        .run(api_key, base_url || null, model || null, validation.credits, existing.id);
+    const snapshot = await firestore.collection('settings')
+      .where('user_id', '==', req.user.id)
+      .where('provider', '==', provider)
+      .limit(1)
+      .get();
+
+    if (!snapshot.empty) {
+      await snapshot.docs[0].ref.update({
+        api_key,
+        base_url: base_url || null,
+        model: model || null,
+        is_active: 1,
+        status: 'active',
+        credits_remaining: validation.credits
+      });
     } else {
-      await db.prepare('INSERT INTO settings (user_id, provider, api_key, base_url, model, credits_remaining) VALUES (?, ?, ?, ?, ?, ?)')
-        .run(req.user.id, provider, api_key, base_url || null, model || null, validation.credits);
+      await firestore.collection('settings').add({
+        user_id: req.user.id,
+        provider,
+        api_key,
+        base_url: base_url || null,
+        model: model || null,
+        credits_remaining: validation.credits,
+        is_active: 1,
+        status: 'active',
+        created_at: new Date().toISOString()
+      });
     }
     
     res.json({ 
@@ -165,15 +194,19 @@ app.post('/api/settings', authenticateToken, async (req: any, res) => {
 
 app.post('/api/settings/refresh', authenticateToken, async (req: any, res) => {
   try {
-    const settings = await db.prepare('SELECT * FROM settings WHERE user_id = ?').all(req.user.id) as any[];
+    const snapshot = await firestore.collection('settings').where('user_id', '==', req.user.id).get();
+    const settings = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })) as any[];
     
     for (const setting of settings) {
       const validation = await validateApiKey(setting.provider, setting.api_key);
-      await db.prepare('UPDATE settings SET credits_remaining = ?, status = ? WHERE id = ?')
-        .run(validation.credits, validation.isValid ? 'active' : 'error', setting.id);
+      await firestore.collection('settings').doc(setting.id).update({
+        credits_remaining: validation.credits,
+        status: validation.isValid ? 'active' : 'error'
+      });
     }
     
-    const updatedSettings = await db.prepare('SELECT * FROM settings WHERE user_id = ?').all(req.user.id);
+    const updatedSnapshot = await firestore.collection('settings').where('user_id', '==', req.user.id).get();
+    const updatedSettings = updatedSnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
     res.json(updatedSettings);
   } catch (error) {
     res.status(500).json({ error: 'Failed to refresh settings' });
@@ -182,7 +215,15 @@ app.post('/api/settings/refresh', authenticateToken, async (req: any, res) => {
 
 app.delete('/api/settings/:provider', authenticateToken, async (req: any, res) => {
   try {
-    await db.prepare('DELETE FROM settings WHERE user_id = ? AND provider = ?').run(req.user.id, req.params.provider);
+    const snapshot = await firestore.collection('settings')
+      .where('user_id', '==', req.user.id)
+      .where('provider', '==', req.params.provider)
+      .get();
+    
+    const batch = firestore.batch();
+    snapshot.docs.forEach(doc => batch.delete(doc.ref));
+    await batch.commit();
+    
     res.json({ success: true });
   } catch (error) {
     res.status(500).json({ error: 'Failed to delete setting' });
@@ -196,7 +237,14 @@ app.post('/api/agents/:id/guide', authenticateToken, async (req: any, res) => {
   
   try {
     // Fetch contacts for context
-    const contacts = await db.prepare('SELECT jid, name FROM contacts WHERE session_id IN (SELECT id FROM whatsapp_sessions WHERE user_id = ?)').all(req.user.id) as any[];
+    const sessionsSnapshot = await firestore.collection('whatsapp_sessions').where('user_id', '==', req.user.id).get();
+    const sessionIds = sessionsSnapshot.docs.map(doc => doc.id);
+    
+    let contacts: any[] = [];
+    if (sessionIds.length > 0) {
+      const contactsSnapshot = await firestore.collection('contacts').where('session_id', 'in', sessionIds).get();
+      contacts = contactsSnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+    }
     
     const response = await interpretGuidance(req.user.id, parseInt(agentId), message, contacts, getSession, io);
     res.json({ response });
@@ -207,131 +255,174 @@ app.post('/api/agents/:id/guide', authenticateToken, async (req: any, res) => {
 });
 
 app.get('/api/agents/:id/rules', authenticateToken, async (req, res) => {
-  const rules = await db.prepare('SELECT * FROM agent_rules WHERE agent_id = ? ORDER BY created_at DESC').all(req.params.id);
-  res.json(rules);
+  try {
+    const snapshot = await firestore.collection('agent_rules')
+      .where('agent_id', '==', req.params.id)
+      .orderBy('created_at', 'desc')
+      .get();
+    const rules = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+    res.json(rules);
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to fetch rules' });
+  }
 });
 
 app.delete('/api/agents/:agentId/rules/:ruleId', authenticateToken, async (req, res) => {
-  await db.prepare('DELETE FROM agent_rules WHERE id = ? AND agent_id = ?').run(req.params.ruleId, req.params.agentId);
-  res.json({ success: true });
+  try {
+    await firestore.collection('agent_rules').doc(req.params.ruleId).delete();
+    res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to delete rule' });
+  }
 });
 
 app.get('/api/agents', authenticateToken, async (req: any, res) => {
-  const agents = await db.prepare('SELECT * FROM agents WHERE user_id = ?').all(req.user.id);
-  res.json(agents);
+  try {
+    const snapshot = await firestore.collection('agents').where('user_id', '==', req.user.id).get();
+    const agents = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+    res.json(agents);
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to fetch agents' });
+  }
 });
 
 app.post('/api/agents', authenticateToken, async (req: any, res) => {
   const { name, personality, role, knowledge_base, brand_company, product_service, objective, tone, playbook, others, avatar, strategy } = req.body;
-  const result = await db.prepare('INSERT INTO agents (user_id, name, personality, role, knowledge_base, brand_company, product_service, objective, tone, playbook, others, avatar, strategy) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(req.user.id, name, personality, role, knowledge_base, brand_company, product_service, objective, tone, playbook, others, avatar, strategy);
-  res.json({ id: result.lastInsertRowid });
+  try {
+    const result = await firestore.collection('agents').add({
+      user_id: req.user.id,
+      name,
+      personality,
+      role,
+      knowledge_base,
+      brand_company,
+      product_service,
+      objective,
+      tone,
+      playbook,
+      others,
+      avatar,
+      strategy,
+      is_active: 1,
+      created_at: new Date().toISOString()
+    });
+    res.json({ id: result.id });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to create agent' });
+  }
 });
 
 app.put('/api/agents/:id', authenticateToken, async (req, res) => {
   const { name, personality, role, knowledge_base, brand_company, product_service, objective, tone, playbook, others, avatar, is_active, strategy } = req.body;
-  await db.prepare('UPDATE agents SET name = ?, personality = ?, role = ?, knowledge_base = ?, brand_company = ?, product_service = ?, objective = ?, tone = ?, playbook = ?, others = ?, avatar = ?, is_active = ?, strategy = ? WHERE id = ?')
-    .run(name, personality, role, knowledge_base, brand_company, product_service, objective, tone, playbook, others, avatar, is_active ? 1 : 0, strategy, req.params.id);
-  res.json({ success: true });
+  try {
+    await firestore.collection('agents').doc(req.params.id).update({
+      name,
+      personality,
+      role,
+      knowledge_base,
+      brand_company,
+      product_service,
+      objective,
+      tone,
+      playbook,
+      others,
+      avatar,
+      is_active: is_active ? 1 : 0,
+      strategy
+    });
+    res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to update agent' });
+  }
 });
 
 app.post('/api/agents/bulk-delete', authenticateToken, async (req, res) => {
   const { ids } = req.body;
-  console.log('Bulk delete request received for agents:', ids);
   if (!Array.isArray(ids) || ids.length === 0) return res.status(400).json({ error: 'No IDs provided' });
 
   try {
     for (const agentId of ids) {
-      console.log(`Processing deletion for agent ${agentId}`);
-      // Find associated sessions to clean up active connections and files
-      const sessions = await db.prepare('SELECT id FROM whatsapp_sessions WHERE agent_id = ?').all(agentId) as any[];
-      console.log(`Found ${sessions.length} sessions for agent ${agentId}`);
+      const sessionsSnapshot = await firestore.collection('whatsapp_sessions').where('agent_id', '==', agentId).get();
       
-      for (const session of sessions) {
-        const sessionId = session.id.toString();
+      for (const sessionDoc of sessionsSnapshot.docs) {
+        const sessionId = sessionDoc.id;
         const sock = getSession(sessionId);
         
         if (sock) {
-          console.log(`Logging out active session ${sessionId}`);
           try {
             await sock.logout();
+            delete sessions[sessionId];
           } catch (e) {
-            console.warn(`Logout failed for session ${sessionId} during bulk agent deletion:`, e);
-            try { sock.end(undefined); } catch (e2) {}
+            console.warn(`Logout failed for session ${sessionId}`);
           }
         }
 
         const sessionDir = path.join(process.cwd(), 'sessions', sessionId);
         if (fs.existsSync(sessionDir)) {
-          console.log(`Removing session directory: ${sessionDir}`);
-          try {
-            fs.rmSync(sessionDir, { recursive: true, force: true });
-          } catch (e) {
-            console.error(`Failed to remove directory for session ${sessionId} during bulk agent deletion:`, e);
-          }
+          fs.rmSync(sessionDir, { recursive: true, force: true });
         }
+        
+        // Delete session and its sub-data
+        const batch = firestore.batch();
+        batch.delete(sessionDoc.ref);
+        const convs = await firestore.collection('conversations').where('session_id', '==', sessionId).get();
+        convs.docs.forEach(doc => batch.delete(doc.ref));
+        const contacts = await firestore.collection('contacts').where('session_id', '==', sessionId).get();
+        contacts.docs.forEach(doc => batch.delete(doc.ref));
+        await batch.commit();
       }
 
-      // The DB records will be deleted automatically due to ON DELETE CASCADE
-      const result = await db.prepare('DELETE FROM agents WHERE id = ?').run(agentId);
-      console.log(`Agent ${agentId} deleted from DB.`);
+      await firestore.collection('agents').doc(agentId).delete();
+      // Rules and training files should also be deleted
+      const rules = await firestore.collection('agent_rules').where('agent_id', '==', agentId).get();
+      const files = await firestore.collection('training_files').where('agent_id', '==', agentId).get();
+      const batch = firestore.batch();
+      rules.docs.forEach(doc => batch.delete(doc.ref));
+      files.docs.forEach(doc => batch.delete(doc.ref));
+      await batch.commit();
     }
     res.json({ success: true });
   } catch (error) {
-    console.error(`Failed to bulk delete agents:`, error);
     res.status(500).json({ error: 'Failed to bulk delete agents' });
   }
 });
 
 app.delete('/api/agents/:id', authenticateToken, async (req, res) => {
   const agentId = req.params.id;
-  
   try {
-    // Find associated sessions to clean up active connections and files
-    const sessions = await db.prepare('SELECT id FROM whatsapp_sessions WHERE agent_id = ?').all(agentId) as any[];
-    
-    for (const session of sessions) {
-      const sessionId = session.id.toString();
+    const sessionsSnapshot = await firestore.collection('whatsapp_sessions').where('agent_id', '==', agentId).get();
+    for (const sessionDoc of sessionsSnapshot.docs) {
+      const sessionId = sessionDoc.id;
       const sock = getSession(sessionId);
-      
       if (sock) {
-        try {
-          await sock.logout();
-        } catch (e) {
-          console.warn(`Logout failed for session ${sessionId} during agent deletion:`, e);
-          try { sock.end(undefined); } catch (e2) {}
-        }
+        try { await sock.logout(); delete sessions[sessionId]; } catch (e) {}
       }
-
       const sessionDir = path.join(process.cwd(), 'sessions', sessionId);
-      if (fs.existsSync(sessionDir)) {
-        try {
-          fs.rmSync(sessionDir, { recursive: true, force: true });
-        } catch (e) {
-          console.error(`Failed to remove directory for session ${sessionId} during agent deletion:`, e);
-        }
-      }
+      if (fs.existsSync(sessionDir)) fs.rmSync(sessionDir, { recursive: true, force: true });
+      
+      const batch = firestore.batch();
+      batch.delete(sessionDoc.ref);
+      const convs = await firestore.collection('conversations').where('session_id', '==', sessionId).get();
+      convs.docs.forEach(doc => batch.delete(doc.ref));
+      await batch.commit();
     }
-
-    // The DB records will be deleted automatically due to ON DELETE CASCADE
-    await db.prepare('DELETE FROM agents WHERE id = ?').run(agentId);
+    await firestore.collection('agents').doc(agentId).delete();
     res.json({ success: true });
   } catch (error) {
-    console.error(`Failed to delete agent ${agentId}:`, error);
     res.status(500).json({ error: 'Failed to delete agent' });
   }
 });
 
 app.post('/api/agents/:id/avatar', authenticateToken, upload.single('avatar'), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
-  
   const avatarUrl = `/uploads/${req.file.filename}`;
-  await db.prepare('UPDATE agents SET avatar = ? WHERE id = ?').run(avatarUrl, req.params.id);
+  await firestore.collection('agents').doc(req.params.id).update({ avatar: avatarUrl });
   res.json({ avatarUrl });
 });
 
 app.post('/api/messages/:id/transcription', authenticateToken, async (req, res) => {
   const { transcription } = req.body;
-  await db.prepare('UPDATE messages SET transcription = ? WHERE id = ?').run(transcription, req.params.id);
+  await firestore.collection('messages').doc(req.params.id).update({ transcription });
   res.json({ success: true });
 });
 
@@ -340,8 +431,13 @@ app.use('/uploads', express.static(path.join(process.cwd(), 'uploads')));
 
 // --- Agent Training Routes ---
 app.get('/api/agents/:id/training-files', authenticateToken, async (req, res) => {
-  const files = await db.prepare('SELECT id, original_name, created_at FROM training_files WHERE agent_id = ?').all(req.params.id);
-  res.json(files);
+  try {
+    const snapshot = await firestore.collection('training_files').where('agent_id', '==', req.params.id).get();
+    const files = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+    res.json(files);
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to fetch training files' });
+  }
 });
 
 app.post('/api/agents/:id/train-file', authenticateToken, upload.single('file'), async (req, res) => {
@@ -362,8 +458,13 @@ app.post('/api/agents/:id/train-file', authenticateToken, upload.single('file'),
       content = fs.readFileSync(req.file.path, 'utf-8');
     }
 
-    await db.prepare('INSERT INTO training_files (agent_id, filename, original_name, content) VALUES (?, ?, ?, ?)')
-      .run(req.params.id, req.file.filename, req.file.originalname, content);
+    await firestore.collection('training_files').add({
+      agent_id: req.params.id,
+      filename: req.file.filename,
+      original_name: req.file.originalname,
+      content,
+      created_at: new Date().toISOString()
+    });
 
     res.json({ success: true });
   } catch (error) {
@@ -372,52 +473,86 @@ app.post('/api/agents/:id/train-file', authenticateToken, upload.single('file'),
   }
 });
 
-app.post('/api/agents/:id/train-history', authenticateToken, async (req, res) => {
-  // Extract knowledge from past conversations for this agent's sessions
-  const sessions = await db.prepare('SELECT id FROM whatsapp_sessions WHERE agent_id = ?').all(req.params.id) as any[];
-  const sessionIds = sessions.map(s => s.id);
+app.post('/api/agents/:id/train-history', authenticateToken, async (req: any, res) => {
+  try {
+    // Extract knowledge from past conversations for this agent's sessions
+    const sessionsSnapshot = await firestore.collection('whatsapp_sessions').where('agent_id', '==', req.params.id).get();
+    const sessionIds = sessionsSnapshot.docs.map(doc => doc.id);
 
-  if (sessionIds.length === 0) return res.json({ success: true, message: 'No sessions found' });
+    if (sessionIds.length === 0) return res.json({ success: true, message: 'No sessions found' });
 
-  const placeholders = sessionIds.map(() => '?').join(',');
-  const messages = await db.prepare(`
-    SELECT m.content 
-    FROM messages m
-    JOIN conversations c ON m.conversation_id = c.id
-    WHERE c.session_id IN (${placeholders})
-    ORDER BY m.created_at DESC
-    LIMIT 100
-  `).all(...sessionIds) as any[];
+    // Fetch conversations for these sessions
+    const convsSnapshot = await firestore.collection('conversations').where('session_id', 'in', sessionIds).get();
+    const convIds = convsSnapshot.docs.map(doc => doc.id);
 
-  const historyContent = messages.map(m => m.content).join('\n');
-  
-  // Save as a special training file or append to knowledge base
-  await db.prepare('INSERT INTO training_files (agent_id, filename, original_name, content) VALUES (?, ?, ?, ?)')
-    .run(req.params.id, `history_${Date.now()}.txt`, 'Chat History Training', historyContent);
+    if (convIds.length === 0) return res.json({ success: true, message: 'No conversations found' });
 
-  res.json({ success: true });
+    // Fetch messages for these conversations
+    const messagesSnapshot = await firestore.collection('messages')
+      .where('conversation_id', 'in', convIds)
+      .orderBy('created_at', 'desc')
+      .limit(100)
+      .get();
+
+    const messages = messagesSnapshot.docs.map(doc => doc.data());
+    const historyContent = messages.map(m => m.content).join('\n');
+    
+    // Save as a special training file
+    await firestore.collection('training_files').add({
+      agent_id: req.params.id,
+      filename: `history_${Date.now()}.txt`,
+      original_name: 'Chat History Training',
+      content: historyContent,
+      created_at: new Date().toISOString()
+    });
+
+    res.json({ success: true });
+  } catch (error) {
+    console.error('History training failed:', error);
+    res.status(500).json({ error: 'Failed to train from history' });
+  }
 });
 
 app.delete('/api/agents/:agentId/training-files/:fileId', authenticateToken, async (req, res) => {
-  const file = await db.prepare('SELECT filename FROM training_files WHERE id = ? AND agent_id = ?').get(req.params.fileId, req.params.agentId) as any;
-  if (file) {
-    const filePath = path.join(process.cwd(), 'uploads', file.filename);
-    if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
-    await db.prepare('DELETE FROM training_files WHERE id = ?').run(req.params.fileId);
+  try {
+    const doc = await firestore.collection('training_files').doc(req.params.fileId).get();
+    if (doc.exists) {
+      const fileData = doc.data();
+      const filePath = path.join(process.cwd(), 'uploads', fileData?.filename);
+      if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      await doc.ref.delete();
+    }
+    res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to delete training file' });
   }
-  res.json({ success: true });
 });
 
 // --- WhatsApp Routes ---
 app.get('/api/whatsapp/sessions', authenticateToken, async (req: any, res) => {
-  const sessions = await db.prepare('SELECT * FROM whatsapp_sessions WHERE user_id = ?').all(req.user.id);
-  res.json(sessions);
+  try {
+    const snapshot = await firestore.collection('whatsapp_sessions').where('user_id', '==', req.user.id).get();
+    const sessions = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+    res.json(sessions);
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to fetch sessions' });
+  }
 });
 
 app.post('/api/whatsapp/sessions', authenticateToken, async (req: any, res) => {
   const { agent_id, name } = req.body;
-  const result = await db.prepare('INSERT INTO whatsapp_sessions (user_id, agent_id, name) VALUES (?, ?, ?)').run(req.user.id, agent_id, name);
-  res.json({ id: result.lastInsertRowid });
+  try {
+    const result = await firestore.collection('whatsapp_sessions').add({
+      user_id: req.user.id,
+      agent_id,
+      name,
+      status: 'disconnected',
+      created_at: new Date().toISOString()
+    });
+    res.json({ id: result.id });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to create session' });
+  }
 });
 
 app.post('/api/whatsapp/sessions/bulk-delete', authenticateToken, async (req: any, res) => {
@@ -427,72 +562,55 @@ app.post('/api/whatsapp/sessions/bulk-delete', authenticateToken, async (req: an
   try {
     for (const sessionId of ids) {
       const sid = sessionId.toString();
-      // Verify ownership
-      const session = await db.prepare('SELECT * FROM whatsapp_sessions WHERE id = ? AND user_id = ?').get(sid, req.user.id);
-      if (!session) continue;
+      const doc = await firestore.collection('whatsapp_sessions').doc(sid).get();
+      if (!doc.exists || doc.data()?.user_id !== req.user.id) continue;
 
       const sock = getSession(sid);
-      
       if (sock) {
-        try {
-          await sock.logout();
-        } catch (e) {
-          console.warn(`Logout failed for session ${sid} during bulk deletion:`, e);
-          try { sock.end(undefined); } catch (e2) {}
-        }
+        try { await sock.logout(); delete sessions[sid]; } catch (e) {}
       }
 
       const sessionDir = path.join(process.cwd(), 'sessions', sid);
-      if (fs.existsSync(sessionDir)) {
-        try {
-          fs.rmSync(sessionDir, { recursive: true, force: true });
-        } catch (e) {
-          console.error(`Failed to remove directory for session ${sid}:`, e);
-        }
-      }
+      if (fs.existsSync(sessionDir)) fs.rmSync(sessionDir, { recursive: true, force: true });
 
-      await db.prepare('DELETE FROM whatsapp_sessions WHERE id = ? AND user_id = ?').run(sessionId, req.user.id);
+      const batch = firestore.batch();
+      batch.delete(doc.ref);
+      const convs = await firestore.collection('conversations').where('session_id', '==', sid).get();
+      convs.docs.forEach(d => batch.delete(d.ref));
+      const contacts = await firestore.collection('contacts').where('session_id', '==', sid).get();
+      contacts.docs.forEach(d => batch.delete(d.ref));
+      await batch.commit();
     }
     res.json({ success: true });
   } catch (error) {
-    console.error('Failed to bulk delete sessions:', error);
     res.status(500).json({ error: 'Failed to bulk delete sessions' });
   }
 });
 
 app.delete('/api/whatsapp/sessions/:id', authenticateToken, async (req: any, res) => {
   const sessionId = req.params.id;
-  const sessionDir = path.join(process.cwd(), 'sessions', sessionId);
-  
   try {
-    // Verify ownership
-    const session = await db.prepare('SELECT * FROM whatsapp_sessions WHERE id = ? AND user_id = ?').get(sessionId, req.user.id);
-    if (!session) {
+    const doc = await firestore.collection('whatsapp_sessions').doc(sessionId).get();
+    if (!doc.exists || doc.data()?.user_id !== req.user.id) {
       return res.status(404).json({ error: 'Session not found' });
     }
 
     const sock = getSession(sessionId);
     if (sock) {
-      try {
-        await sock.logout();
-      } catch (e) {
-        console.warn(`Logout failed for session ${sessionId}, forcing close:`, e);
-        try { sock.end(undefined); } catch (e2) {}
-      }
+      try { await sock.logout(); delete sessions[sessionId]; } catch (e) {}
     }
     
-    if (fs.existsSync(sessionDir)) {
-      try {
-        fs.rmSync(sessionDir, { recursive: true, force: true });
-      } catch (e) {
-        console.error(`Failed to remove directory for session ${sessionId}:`, e);
-      }
-    }
+    const sessionDir = path.join(process.cwd(), 'sessions', sessionId);
+    if (fs.existsSync(sessionDir)) fs.rmSync(sessionDir, { recursive: true, force: true });
     
-    await db.prepare('DELETE FROM whatsapp_sessions WHERE id = ? AND user_id = ?').run(sessionId, req.user.id);
+    const batch = firestore.batch();
+    batch.delete(doc.ref);
+    const convs = await firestore.collection('conversations').where('session_id', '==', sessionId).get();
+    convs.docs.forEach(d => batch.delete(d.ref));
+    await batch.commit();
+    
     res.json({ success: true });
   } catch (error) {
-    console.error(`Failed to delete session ${sessionId}:`, error);
     res.status(500).json({ error: 'Failed to delete session' });
   }
 });
@@ -501,8 +619,8 @@ app.post('/api/whatsapp/sessions/:id/sync', authenticateToken, async (req: any, 
   const sessionId = req.params.id;
   try {
     // Verify ownership
-    const session = await db.prepare('SELECT * FROM whatsapp_sessions WHERE id = ? AND user_id = ?').get(sessionId, req.user.id);
-    if (!session) {
+    const doc = await firestore.collection('whatsapp_sessions').doc(sessionId).get();
+    if (!doc.exists || doc.data()?.user_id !== req.user.id) {
       return res.status(404).json({ error: 'Session not found' });
     }
 
@@ -518,8 +636,8 @@ app.post('/api/whatsapp/sessions/:id/connect', authenticateToken, async (req: an
   const sessionId = req.params.id;
   try {
     // Verify ownership
-    const session = await db.prepare('SELECT * FROM whatsapp_sessions WHERE id = ? AND user_id = ?').get(sessionId, req.user.id);
-    if (!session) {
+    const doc = await firestore.collection('whatsapp_sessions').doc(sessionId).get();
+    if (!doc.exists || doc.data()?.user_id !== req.user.id) {
       return res.status(404).json({ error: 'Session not found' });
     }
 
@@ -535,8 +653,8 @@ app.post('/api/whatsapp/sessions/:id/disconnect', authenticateToken, async (req:
   
   try {
     // Verify ownership
-    const session = await db.prepare('SELECT * FROM whatsapp_sessions WHERE id = ? AND user_id = ?').get(sessionId, req.user.id);
-    if (!session) {
+    const doc = await firestore.collection('whatsapp_sessions').doc(sessionId).get();
+    if (!doc.exists || doc.data()?.user_id !== req.user.id) {
       return res.status(404).json({ error: 'Session not found' });
     }
 
@@ -546,6 +664,7 @@ app.post('/api/whatsapp/sessions/:id/disconnect', authenticateToken, async (req:
     if (sock) {
       try {
         await sock.logout();
+        delete sessions[sessionId];
       } catch (e) {
         console.warn(`Logout failed for session ${sessionId}, forcing close:`, e);
         try { sock.end(undefined); } catch (e2) {}
@@ -558,10 +677,15 @@ app.post('/api/whatsapp/sessions/:id/disconnect', authenticateToken, async (req:
     }
     
     // Remove all conversations and messages for this session
-    await db.prepare('DELETE FROM conversations WHERE session_id = ?').run(sessionId);
-    await db.prepare('DELETE FROM contacts WHERE session_id = ?').run(sessionId);
+    const batch = firestore.batch();
+    const convs = await firestore.collection('conversations').where('session_id', '==', sessionId).get();
+    convs.docs.forEach(d => batch.delete(d.ref));
+    const contacts = await firestore.collection('contacts').where('session_id', '==', sessionId).get();
+    contacts.docs.forEach(d => batch.delete(d.ref));
     
-    await db.prepare('UPDATE whatsapp_sessions SET status = ?, number = NULL WHERE id = ?').run('disconnected', sessionId);
+    batch.update(doc.ref, { status: 'disconnected', number: null });
+    await batch.commit();
+
     io.emit('connection_status', { sessionId, status: 'disconnected' });
     io.emit('session_disconnected', { sessionId }); // New event for UI to clear chats
     
@@ -573,97 +697,113 @@ app.post('/api/whatsapp/sessions/:id/disconnect', authenticateToken, async (req:
     if (fs.existsSync(sessionDir)) {
       fs.rmSync(sessionDir, { recursive: true, force: true });
     }
-    await db.prepare('DELETE FROM conversations WHERE session_id = ?').run(sessionId);
-    await db.prepare('UPDATE whatsapp_sessions SET status = ?, number = NULL WHERE id = ?').run('disconnected', sessionId);
+    
+    const doc = await firestore.collection('whatsapp_sessions').doc(sessionId).get();
+    if (doc.exists) {
+      await doc.ref.update({ status: 'disconnected', number: null });
+    }
+    
     res.json({ success: true, message: 'Disconnected with forced cleanup' });
   }
 });
 
 app.get('/api/agents/session/:sessionId', authenticateToken, async (req, res) => {
-  const session = await db.prepare('SELECT agent_id FROM whatsapp_sessions WHERE id = ?').get(req.params.sessionId) as any;
-  if (!session || !session.agent_id) return res.status(404).json({ error: 'Session or agent not found' });
+  try {
+    const sessionDoc = await firestore.collection('whatsapp_sessions').doc(req.params.sessionId).get();
+    if (!sessionDoc.exists || !sessionDoc.data()?.agent_id) {
+      return res.status(404).json({ error: 'Session or agent not found' });
+    }
 
-  const agent = await db.prepare('SELECT * FROM agents WHERE id = ?').get(session.agent_id) as any;
-  if (!agent) return res.status(404).json({ error: 'Agent not found' });
+    const agentId = sessionDoc.data()?.agent_id;
+    const agentDoc = await firestore.collection('agents').doc(agentId).get();
+    if (!agentDoc.exists) return res.status(404).json({ error: 'Agent not found' });
 
-  // Also fetch training files
-  const trainingFiles = await db.prepare('SELECT content FROM training_files WHERE agent_id = ?').all(agent.id) as any[];
-  const trainingData = trainingFiles.map(f => f.content).join('\n\n');
+    const agent = { id: agentDoc.id, ...agentDoc.data() };
 
-  res.json({ ...agent, trainingData });
+    // Also fetch training files
+    const trainingSnapshot = await firestore.collection('training_files').where('agent_id', '==', agentId).get();
+    const trainingData = trainingSnapshot.docs.map(doc => doc.data().content).join('\n\n');
+
+    res.json({ ...agent, trainingData });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to fetch agent session data' });
+  }
 });
 
 // --- WhatsApp Contact Routes ---
-app.get('/api/whatsapp/contacts', authenticateToken, async (req, res) => {
-  const contacts = await db.prepare(`
-    SELECT c.*, ws.number as session_number 
-    FROM contacts c
-    JOIN whatsapp_sessions ws ON c.session_id = ws.id
-    ORDER BY c.name ASC
-  `).all();
-  res.json(contacts);
+app.get('/api/whatsapp/contacts', authenticateToken, async (req: any, res) => {
+  try {
+    const sessionsSnapshot = await firestore.collection('whatsapp_sessions').where('user_id', '==', req.user.id).get();
+    const sessionIds = sessionsSnapshot.docs.map(doc => doc.id);
+    
+    if (sessionIds.length === 0) return res.json([]);
+
+    const contactsSnapshot = await firestore.collection('contacts').where('session_id', 'in', sessionIds).get();
+    const contacts = contactsSnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+    res.json(contacts);
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to fetch contacts' });
+  }
 });
 
 // --- Conversation Routes ---
 app.get('/api/conversations', authenticateToken, async (req: any, res) => {
-  const conversations = await db.prepare(`
-    SELECT 
-      c.*, 
-      COALESCE(c.contact_name, (SELECT name FROM contacts WHERE jid = c.contact_number AND name IS NOT NULL LIMIT 1)) as contact_name,
-      ws.number as session_number, 
-      a.name as agent_name,
-      (SELECT content FROM messages WHERE conversation_id = c.id ORDER BY created_at DESC LIMIT 1) as last_message_content,
-      (SELECT type FROM messages WHERE conversation_id = c.id ORDER BY created_at DESC LIMIT 1) as last_message_type
-    FROM conversations c
-    JOIN whatsapp_sessions ws ON c.session_id = ws.id
-    JOIN agents a ON ws.agent_id = a.id
-    WHERE ws.user_id = ?
-    ORDER BY c.last_message_at DESC
-  `).all(req.user.id);
-  res.json(conversations);
+  try {
+    const sessionsSnapshot = await firestore.collection('whatsapp_sessions').where('user_id', '==', req.user.id).get();
+    const sessionIds = sessionsSnapshot.docs.map(doc => doc.id);
+    
+    if (sessionIds.length === 0) return res.json([]);
+
+    const snapshot = await firestore.collection('conversations')
+      .where('session_id', 'in', sessionIds)
+      .orderBy('last_message_at', 'desc')
+      .get();
+    
+    const conversations = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+    res.json(conversations);
+  } catch (error) {
+    console.error('Fetch conversations failed:', error);
+    res.status(500).json({ error: 'Failed to fetch conversations' });
+  }
 });
 
 app.get('/api/conversations/:id/messages', authenticateToken, async (req, res) => {
-  const messages = await db.prepare('SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at ASC').all(req.params.id);
-  
-  // Reset unread count when messages are fetched
-  await db.prepare('UPDATE conversations SET unread_count = 0 WHERE id = ?').run(req.params.id);
-  io.emit('unread_reset', { conversationId: req.params.id });
-  
-  res.json(messages);
+  try {
+    const snapshot = await firestore.collection('messages')
+      .where('conversation_id', '==', req.params.id)
+      .orderBy('created_at', 'asc')
+      .get();
+    
+    const messages = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+    
+    // Reset unread count
+    await firestore.collection('conversations').doc(req.params.id).update({ unread_count: 0 });
+    io.emit('unread_reset', { conversationId: req.params.id });
+    
+    res.json(messages);
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to fetch messages' });
+  }
 });
 
 app.put('/api/conversations/:id/flags', authenticateToken, async (req, res) => {
   const { is_saved, is_ordered, is_rated, is_audited, is_autopilot } = req.body;
-  const updates: string[] = [];
-  const params: any[] = [];
+  const updates: any = {};
 
-  if (is_saved !== undefined) {
-    updates.push('is_saved = ?');
-    params.push(is_saved ? 1 : 0);
-  }
-  if (is_ordered !== undefined) {
-    updates.push('is_ordered = ?');
-    params.push(is_ordered ? 1 : 0);
-  }
-  if (is_rated !== undefined) {
-    updates.push('is_rated = ?');
-    params.push(is_rated ? 1 : 0);
-  }
-  if (is_audited !== undefined) {
-    updates.push('is_audited = ?');
-    params.push(is_audited ? 1 : 0);
-  }
-  if (is_autopilot !== undefined) {
-    updates.push('is_autopilot = ?');
-    params.push(is_autopilot ? 1 : 0);
-  }
+  if (is_saved !== undefined) updates.is_saved = is_saved ? 1 : 0;
+  if (is_ordered !== undefined) updates.is_ordered = is_ordered ? 1 : 0;
+  if (is_rated !== undefined) updates.is_rated = is_rated ? 1 : 0;
+  if (is_audited !== undefined) updates.is_audited = is_audited ? 1 : 0;
+  if (is_autopilot !== undefined) updates.is_autopilot = is_autopilot ? 1 : 0;
 
-  if (updates.length === 0) return res.status(400).json({ error: 'No flags provided' });
+  if (Object.keys(updates).length === 0) return res.status(400).json({ error: 'No flags provided' });
 
-  params.push(req.params.id);
-  await db.prepare(`UPDATE conversations SET ${updates.join(', ')} WHERE id = ?`).run(...params);
-  res.json({ success: true });
+  try {
+    await firestore.collection('conversations').doc(req.params.id).update(updates);
+    res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to update flags' });
+  }
 });
 
 // --- Background Reminder Job ---
@@ -671,24 +811,37 @@ async function checkReminders() {
   console.log('Running background reminder check...');
   try {
     // Query conversations that need a reminder
-    const conversations = await db.prepare(`
-      SELECT c.*, ws.id as session_id_val
-      FROM conversations c
-      JOIN whatsapp_sessions ws ON c.session_id = ws.id
-      WHERE c.is_saved = 0 
-        AND (c.is_ordered = 1 OR c.is_audited = 1)
-        AND c.is_rated = 1
-        AND (c.contact_name IS NULL OR LOWER(c.contact_name) NOT LIKE '%client%')
-        AND ws.status = 'connected'
-        AND c.is_autopilot = 1 -- STRICTLY Autopilot only
-        AND c.last_message_at < datetime('now', '-3 days')
-        AND (c.last_reminder_sent_at IS NULL OR c.last_reminder_sent_at < datetime('now', '-3 days'))
-    `).all() as any[];
+    const snapshot = await firestore.collection('conversations')
+      .where('is_saved', '==', 0)
+      .where('is_rated', '==', 1)
+      .where('is_autopilot', '==', 1)
+      .get();
+    
+    const conversations = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })) as any[];
 
-    console.log(`Found ${conversations.length} conversations needing reminders`);
+    console.log(`Found ${conversations.length} potential conversations needing reminders`);
 
     for (const conv of conversations) {
-      const sock = getSession(conv.session_id_val.toString());
+      if (conv.is_ordered !== 1 && conv.is_audited !== 1) continue;
+      if (conv.contact_name && conv.contact_name.toLowerCase().includes('client')) continue;
+
+      // Check last_message_at (3 days ago)
+      const lastMsgAt = new Date(conv.last_message_at);
+      const threeDaysAgo = new Date();
+      threeDaysAgo.setDate(threeDaysAgo.getDate() - 3);
+      
+      if (lastMsgAt > threeDaysAgo) continue;
+
+      // Check last_reminder_sent_at
+      if (conv.last_reminder_sent_at) {
+        const lastReminderAt = new Date(conv.last_reminder_sent_at);
+        if (lastReminderAt > threeDaysAgo) continue;
+      }
+
+      const sessionDoc = await firestore.collection('whatsapp_sessions').doc(conv.session_id).get();
+      if (!sessionDoc.exists || sessionDoc.data()?.status !== 'connected') continue;
+
+      const sock = getSession(conv.session_id);
       if (!sock) continue;
 
       const reminderText = "Hi! We noticed it's been a few days since our last chat. What are your thoughts on our website? Also, which service are you interested in and when do you plan to avail it? We'd love to help you further!";
@@ -697,11 +850,18 @@ async function checkReminders() {
         await sock.sendMessage(conv.contact_number, { text: reminderText });
         
         // Save reminder to DB
-        await db.prepare('INSERT INTO messages (conversation_id, sender, content, type) VALUES (?, ?, ?, ?)')
-          .run(conv.id, 'agent', reminderText, 'text');
+        await firestore.collection('messages').add({
+          conversation_id: conv.id,
+          sender: 'agent',
+          content: reminderText,
+          type: 'text',
+          created_at: new Date().toISOString()
+        });
         
-        await db.prepare('UPDATE conversations SET last_message_at = CURRENT_TIMESTAMP, last_reminder_sent_at = CURRENT_TIMESTAMP WHERE id = ?')
-          .run(conv.id);
+        await firestore.collection('conversations').doc(conv.id).update({
+          last_message_at: new Date().toISOString(),
+          last_reminder_sent_at: new Date().toISOString()
+        });
 
         console.log(`Sent reminder to ${conv.contact_number}`);
         
@@ -711,11 +871,7 @@ async function checkReminders() {
           sender: 'agent',
           content: reminderText,
           type: 'text',
-          created_at: new Date().toISOString(),
-          is_saved: conv.is_saved,
-          is_ordered: conv.is_ordered,
-          is_rated: conv.is_rated,
-          is_audited: conv.is_audited
+          created_at: new Date().toISOString()
         });
 
         // Small delay between reminders to avoid rate limiting
@@ -764,30 +920,44 @@ app.post('/api/whatsapp/send', authenticateToken, upload.single('file'), async (
     const result = await sock.sendMessage(jid, messageOptions);
     
     // Save to DB
-    let conversation = await db.prepare('SELECT * FROM conversations WHERE session_id = ? AND contact_number = ?').get(sessionId, jid) as any;
-    if (!conversation) {
-      const convResult = await db.prepare('INSERT INTO conversations (session_id, contact_number) VALUES (?, ?)').run(sessionId, jid);
-      conversation = { id: convResult.lastInsertRowid };
+    const convSnapshot = await firestore.collection('conversations')
+      .where('session_id', '==', sessionId)
+      .where('contact_number', '==', jid)
+      .limit(1)
+      .get();
+    
+    let conversationId;
+    if (convSnapshot.empty) {
+      const convResult = await firestore.collection('conversations').add({
+        session_id: sessionId,
+        contact_number: jid,
+        last_message_at: new Date().toISOString()
+      });
+      conversationId = convResult.id;
+    } else {
+      conversationId = convSnapshot.docs[0].id;
     }
     
-    const msgResult = await db.prepare('INSERT INTO messages (conversation_id, sender, content, type) VALUES (?, ?, ?, ?)')
-      .run(conversation.id, 'agent', text || `[${type}]`, type);
-    const messageId = msgResult.lastInsertRowid;
-    
-    await db.prepare('UPDATE conversations SET last_message_at = CURRENT_TIMESTAMP WHERE id = ?').run(conversation.id);
-
-    // Emit event for real-time updates
-    io.emit('new_message', {
-      id: messageId,
-      conversation_id: conversation.id,
+    const msgResult = await firestore.collection('messages').add({
+      conversation_id: conversationId,
       sender: 'agent',
       content: text || `[${type}]`,
       type,
-      created_at: new Date().toISOString(),
-      is_saved: conversation.is_saved,
-      is_ordered: conversation.is_ordered,
-      is_rated: conversation.is_rated,
-      is_audited: conversation.is_audited
+      created_at: new Date().toISOString()
+    });
+    
+    await firestore.collection('conversations').doc(conversationId).update({
+      last_message_at: new Date().toISOString()
+    });
+
+    // Emit event for real-time updates
+    io.emit('new_message', {
+      id: msgResult.id,
+      conversation_id: conversationId,
+      sender: 'agent',
+      content: text || `[${type}]`,
+      type,
+      created_at: new Date().toISOString()
     });
 
     res.json({ success: true, result });
@@ -800,53 +970,78 @@ app.post('/api/whatsapp/send', authenticateToken, upload.single('file'), async (
 // --- Bulk Messaging Routes ---
 app.post('/api/bulk/campaigns', authenticateToken, async (req, res) => {
   const { name, message, recipients } = req.body;
-  const result = await db.prepare('INSERT INTO bulk_campaigns (name, message) VALUES (?, ?)').run(name, message);
-  const campaignId = result.lastInsertRowid;
+  try {
+    const result = await firestore.collection('bulk_campaigns').add({
+      name,
+      message,
+      status: 'pending',
+      created_at: new Date().toISOString()
+    });
+    const campaignId = result.id;
 
-  const insertRecipient = await db.prepare('INSERT INTO bulk_recipients (campaign_id, number) VALUES (?, ?)');
-  for (const number of recipients) {
-    await insertRecipient.run(campaignId, number);
+    for (const number of recipients) {
+      await firestore.collection('bulk_recipients').add({
+        campaign_id: campaignId,
+        number,
+        status: 'pending'
+      });
+    }
+
+    // Start background processing
+    processBulkCampaign(campaignId);
+
+    res.json({ id: campaignId });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to create campaign' });
   }
-
-  // Start background processing
-  processBulkCampaign(campaignId as number);
-
-  res.json({ id: campaignId });
 });
 
-async function processBulkCampaign(campaignId: number) {
-  const campaign = await db.prepare('SELECT * FROM bulk_campaigns WHERE id = ?').get(campaignId) as any;
-  const recipients = await db.prepare('SELECT * FROM bulk_recipients WHERE campaign_id = ? AND status = ?').all(campaignId, 'pending') as any[];
-  
-  // Get first available connected session
-  const session = await db.prepare('SELECT * FROM whatsapp_sessions WHERE status = ? LIMIT 1').get('connected') as any;
-  if (!session) {
-    console.error('No connected WhatsApp session for bulk campaign');
-    await db.prepare('UPDATE bulk_campaigns SET status = ? WHERE id = ?').run('failed', campaignId);
-    return;
-  }
+async function processBulkCampaign(campaignId: string) {
+  try {
+    const campaignDoc = await firestore.collection('bulk_campaigns').doc(campaignId).get();
+    if (!campaignDoc.exists) return;
+    const campaign = campaignDoc.data();
 
-  const sock = getSession(session.id.toString());
-  if (!sock) return;
-
-  await db.prepare('UPDATE bulk_campaigns SET status = ? WHERE id = ?').run('processing', campaignId);
-
-  for (const recipient of recipients) {
-    try {
-      const jid = `${recipient.number}@s.whatsapp.net`;
-      await sock.sendMessage(jid, { text: campaign.message });
-      await db.prepare('UPDATE bulk_recipients SET status = ? WHERE id = ?').run('sent', recipient.id);
-      
-      // Random delay between 10-30 seconds to mimic human behavior
-      const delay = Math.floor(Math.random() * 20000) + 10000;
-      await new Promise(resolve => setTimeout(resolve, delay));
-    } catch (error) {
-      console.error(`Failed to send bulk message to ${recipient.number}:`, error);
-      await db.prepare('UPDATE bulk_recipients SET status = ? WHERE id = ?').run('failed', recipient.id);
+    const recipientsSnapshot = await firestore.collection('bulk_recipients')
+      .where('campaign_id', '==', campaignId)
+      .where('status', '==', 'pending')
+      .get();
+    
+    const recipients = recipientsSnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })) as any[];
+    
+    // Get first available connected session
+    const sessionsSnapshot = await firestore.collection('whatsapp_sessions').where('status', '==', 'connected').limit(1).get();
+    if (sessionsSnapshot.empty) {
+      console.error('No connected WhatsApp session for bulk campaign');
+      await firestore.collection('bulk_campaigns').doc(campaignId).update({ status: 'failed' });
+      return;
     }
-  }
 
-  await db.prepare('UPDATE bulk_campaigns SET status = ? WHERE id = ?').run('completed', campaignId);
+    const sessionId = sessionsSnapshot.docs[0].id;
+    const sock = getSession(sessionId);
+    if (!sock) return;
+
+    await firestore.collection('bulk_campaigns').doc(campaignId).update({ status: 'processing' });
+
+    for (const recipient of recipients) {
+      try {
+        const jid = `${recipient.number}@s.whatsapp.net`;
+        await sock.sendMessage(jid, { text: campaign?.message });
+        await firestore.collection('bulk_recipients').doc(recipient.id).update({ status: 'sent' });
+        
+        // Random delay between 10-30 seconds to mimic human behavior
+        const delay = Math.floor(Math.random() * 20000) + 10000;
+        await new Promise(resolve => setTimeout(resolve, delay));
+      } catch (error) {
+        console.error(`Failed to send bulk message to ${recipient.number}:`, error);
+        await firestore.collection('bulk_recipients').doc(recipient.id).update({ status: 'failed' });
+      }
+    }
+
+    await firestore.collection('bulk_campaigns').doc(campaignId).update({ status: 'completed' });
+  } catch (error) {
+    console.error('Bulk campaign processing failed:', error);
+  }
 }
 
 // --- Vite Middleware ---
@@ -864,8 +1059,17 @@ if (process.env.NODE_ENV !== 'production') {
   });
 }
 
-// Initialize Database
-await initDb();
+// Initialize Firestore (ensure users exist)
+const usersSnapshot = await firestore.collection('users').limit(1).get();
+if (usersSnapshot.empty) {
+  console.log('Creating default user...');
+  const hashedPassword = bcrypt.hashSync('admin123', 10);
+  await firestore.collection('users').add({
+    username: 'admin',
+    password: hashedPassword,
+    created_at: new Date().toISOString()
+  });
+}
 
 httpServer.listen(PORT, '0.0.0.0', async () => {
   console.log(`Server is listening on 0.0.0.0:${PORT}`);
@@ -873,12 +1077,12 @@ httpServer.listen(PORT, '0.0.0.0', async () => {
   
   // Reconnect previously connected sessions on startup
   try {
-    const connectedSessions = await db.prepare("SELECT id FROM whatsapp_sessions WHERE status = 'connected'").all() as any[];
-    console.log(`Found ${connectedSessions.length} sessions to reconnect on startup`);
-    for (const session of connectedSessions) {
-      console.log(`Attempting to reconnect session ${session.id}...`);
-      connectToWhatsApp(session.id.toString(), io).catch(err => {
-        console.error(`Failed to reconnect session ${session.id}:`, err);
+    const sessionsSnapshot = await firestore.collection('whatsapp_sessions').where('status', '==', 'connected').get();
+    console.log(`Found ${sessionsSnapshot.size} sessions to reconnect on startup`);
+    for (const sessionDoc of sessionsSnapshot.docs) {
+      console.log(`Attempting to reconnect session ${sessionDoc.id}...`);
+      connectToWhatsApp(sessionDoc.id, io).catch(err => {
+        console.error(`Failed to reconnect session ${sessionDoc.id}:`, err);
       });
     }
   } catch (error) {

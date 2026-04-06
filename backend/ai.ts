@@ -13,116 +13,70 @@ export async function getActiveApiKeys(userId: number) {
   return await db.prepare("SELECT * FROM settings WHERE user_id = ? AND is_active = 1 AND status = 'active' ORDER BY id ASC").all(userId) as any[];
 }
 
+const DEFAULT_KEYS = {
+  deepseek: 'sk-d612c504e913431ca23ae732e33b6ef4'
+};
+
 export async function callAI(userId: number, prompt: string, systemInstruction?: string, media?: any) {
   const keys = await getActiveApiKeys(userId);
   
-  if (keys.length === 0) {
-    // Fallback to environment Gemini key if no user keys are configured
-    if (process.env.GEMINI_API_KEY) {
-      try {
-        return await callGemini(process.env.GEMINI_API_KEY, prompt, systemInstruction, media);
-      } catch (error: any) {
-        console.error('Gemini fallback failed, trying RapidAPI Llama:', error.message);
-        return await callRapidAPILlama(prompt, systemInstruction);
-      }
-    }
-    // If no Gemini key, try RapidAPI Llama directly
-    return await callRapidAPILlama(prompt, systemInstruction);
-  }
+  // Use user-configured DeepSeek key if available, otherwise use default
+  const userKey = keys.find(k => k.provider === 'deepseek');
+  const apiKey = userKey?.api_key || process.env.DEEPSEEK_API_KEY || DEFAULT_KEYS.deepseek;
 
-  let creditError = false;
-  for (const key of keys) {
-    try {
-      console.log(`Attempting AI call with provider: ${key.provider}`);
-      
-      let responseText = '';
-      
-      if (key.provider === 'gemini') {
-        responseText = await callGemini(key.api_key, prompt, systemInstruction, media);
-      } else if (key.provider === 'openai' || key.provider === 'chatgpt') {
-        responseText = await callOpenAI(key.api_key, prompt, systemInstruction);
-      } else if (key.provider === 'rapidapi') {
-        responseText = await callRapidAPILlama(prompt, systemInstruction, key.api_key);
-      } else {
-        responseText = await callGenericOpenAI(key.api_key, prompt, systemInstruction, key.baseUrl);
-      }
-
-      await db.prepare('UPDATE settings SET credits_remaining = MAX(0, credits_remaining - 0.01) WHERE id = ?').run(key.id);
-      return responseText;
-    } catch (error: any) {
-      console.error(`AI call failed for ${key.provider}:`, error.message);
-      if (error.message.includes('credit') || error.message.includes('token') || error.message.includes('limit') || error.message.includes('quota')) {
-        await db.prepare("UPDATE settings SET status = 'error' WHERE id = ?").run(key.id);
-        creditError = true;
-      }
-      continue;
-    }
-  }
-
-  // Final fallback to RapidAPI Llama if all configured keys fail
   try {
-    console.log('All configured providers failed, attempting final fallback to RapidAPI Llama');
-    return await callRapidAPILlama(prompt, systemInstruction);
+    console.log(`Attempting AI call with DeepSeek`);
+    const responseText = await callDeepSeek(apiKey, prompt, systemInstruction);
+
+    if (userKey) {
+      await db.prepare('UPDATE settings SET credits_remaining = MAX(0, credits_remaining - 0.01) WHERE id = ?').run(userKey.id);
+    }
+    return responseText;
   } catch (error: any) {
-    console.error('Final fallback to RapidAPI Llama failed:', error.message);
+    console.error(`DeepSeek call failed:`, error.message);
+    
+    // If user key failed and we haven't tried default yet, try default
+    if (userKey && apiKey !== DEFAULT_KEYS.deepseek) {
+      try {
+        console.log('User key failed, attempting default DeepSeek key');
+        return await callDeepSeek(DEFAULT_KEYS.deepseek, prompt, systemInstruction);
+      } catch (defaultError: any) {
+        console.error('Default DeepSeek key also failed:', defaultError.message);
+      }
+    }
+    
+    throw new Error('DeepSeek AI provider failed. Please check your API key or connection.');
   }
-
-  if (creditError) {
-    throw new Error('The API token has been reached. Kindly update your API.');
-  }
-
-  throw new Error('All configured AI providers failed. Please check your API keys and credits.');
 }
 
-async function callRapidAPILlama(prompt: string, systemInstruction?: string, overrideApiKey?: string) {
-  const apiKey = overrideApiKey || process.env.RAPIDAPI_KEY || '96d550ef23msh9b587ba98339919p14da8ajsn29541cd0a029';
-  const hostname = 'open-ai21.p.rapidapi.com';
-  const path = '/conversationllama';
-
+async function callDeepSeek(apiKey: string, prompt: string, systemInstruction?: string) {
   try {
-    const response = await fetch(`https://${hostname}${path}`, {
+    const response = await fetch('https://api.deepseek.com/v1/chat/completions', {
       method: 'POST',
       headers: {
-        'x-rapidapi-key': apiKey,
-        'x-rapidapi-host': hostname,
-        'Content-Type': 'application/json'
+        'Authorization': `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
       },
       body: JSON.stringify({
+        model: 'deepseek-chat',
         messages: [
           ...(systemInstruction ? [{ role: 'system', content: systemInstruction }] : []),
           { role: 'user', content: prompt }
         ],
-        web_access: false
-      })
+      }),
     });
 
     if (!response.ok) {
-      const errorText = await response.text();
-      throw new Error(`RapidAPI Llama error (${response.status}): ${errorText}`);
+      const error = await response.json();
+      throw new Error(error.error?.message || `DeepSeek error: ${response.statusText}`);
     }
 
     const data = await response.json();
-    // The response format for this specific API might vary, but usually it's in a 'result' or 'choices' field.
-    // Based on common RapidAPI AI wrappers, it might be data.result or data.choices[0].message.content
-    // Let's try to handle both common formats.
-    return data.result || data.choices?.[0]?.message?.content || data.response || JSON.stringify(data);
+    return data.choices[0]?.message?.content || '';
   } catch (error: any) {
-    console.error('RapidAPI Llama call failed:', error.message);
+    console.error('DeepSeek call failed:', error.message);
     throw error;
   }
-}
-
-async function callGemini(apiKey: string, prompt: string, systemInstruction?: string, media?: any) {
-  const ai = new GoogleGenAI({ apiKey });
-  const contents = media ? { parts: [{ text: prompt }, media] } : prompt;
-  const response = await ai.models.generateContent({
-    model: "gemini-3-flash-preview",
-    contents: contents,
-    config: {
-      systemInstruction: systemInstruction,
-    },
-  });
-  return response.text || '';
 }
 
 async function scrapeURL(url: string): Promise<string> {
@@ -292,66 +246,5 @@ export async function interpretGuidance(userId: number, agentId: number, message
   } catch (e: any) {
     console.error('Failed to interpret guidance:', e);
     return `I'm sorry, I couldn't process that training instruction right now. Error: ${e.message}`;
-  }
-}
-
-async function callOpenAI(apiKey: string, prompt: string, systemInstruction?: string) {
-  try {
-    const response = await fetch('https://api.openai.com/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model: 'gpt-4o',
-        messages: [
-          ...(systemInstruction ? [{ role: 'system', content: systemInstruction }] : []),
-          { role: 'user', content: prompt }
-        ],
-      }),
-    });
-
-    if (!response.ok) {
-      const error = await response.json();
-      throw new Error(error.error?.message || `OpenAI error: ${response.statusText}`);
-    }
-
-    const data = await response.json();
-    return data.choices[0]?.message?.content || '';
-  } catch (error: any) {
-    console.error('OpenAI call failed:', error.message);
-    throw error;
-  }
-}
-
-async function callGenericOpenAI(apiKey: string, prompt: string, systemInstruction?: string, baseUrl?: string) {
-  const url = baseUrl || 'https://api.openai.com/v1/chat/completions';
-  try {
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model: 'gpt-3.5-turbo', // Default model for generic providers
-        messages: [
-          ...(systemInstruction ? [{ role: 'system', content: systemInstruction }] : []),
-          { role: 'user', content: prompt }
-        ],
-      }),
-    });
-
-    if (!response.ok) {
-      const error = await response.json();
-      throw new Error(error.error?.message || `Generic AI error: ${response.statusText}`);
-    }
-
-    const data = await response.json();
-    return data.choices[0]?.message?.content || '';
-  } catch (error: any) {
-    console.error('Generic AI call failed:', error.message);
-    throw error;
   }
 }
